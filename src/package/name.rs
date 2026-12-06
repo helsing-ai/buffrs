@@ -63,7 +63,7 @@ impl PackageName {
     }
 
     /// Determine if this character is allowed anywhere in a package name.
-    fn is_allowed(c: char) -> bool {
+    pub(crate) fn is_allowed(c: char) -> bool {
         let is_ascii_lowercase_alphanumeric =
             |c: char| c.is_ascii_alphanumeric() && !c.is_ascii_uppercase();
         match c {
