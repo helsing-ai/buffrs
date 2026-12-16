@@ -141,14 +141,23 @@ impl FromStr for DependencyLocator {
     type Err = miette::Report;
 
     fn from_str(dependency: &str) -> miette::Result<Self> {
+        let lower_kebab = |c: char| {
+            (c.is_lowercase() && c.is_ascii_alphabetic()) || c.is_ascii_digit() || c == '-'
+        };
+
         let (repository, dependency) = dependency
             .trim()
             .split_once('/')
             .ok_or_else(|| miette!("locator {dependency} is missing a repository delimiter"))?;
 
         ensure!(
-            repository.chars().all(PackageName::is_allowed),
+            repository.chars().all(lower_kebab),
             "repository {repository} is not in kebab case"
+        );
+
+        ensure!(
+            !repository.starts_with(|c: char| c.is_ascii_digit()),
+            "repository {repository} must not start with a digit"
         );
 
         ensure!(!repository.is_empty(), "repository must not be empty");
@@ -515,5 +524,6 @@ mod tests {
         assert!("repo/pkg@=1#meta".parse::<DependencyLocator>().is_err());
         assert!("repo/PKG@=1.0".parse::<DependencyLocator>().is_err());
         assert!("REPO/pkg@=1.0".parse::<DependencyLocator>().is_err());
+        assert!("2protos/pkg@=1.0".parse::<DependencyLocator>().is_err());
     }
 }
