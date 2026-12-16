@@ -141,7 +141,9 @@ impl Manifest {
         match manifest {
             Manifest::Package(manifest) => Ok(manifest),
             Manifest::Workspace(_) => {
-                miette::bail!("A packages manifest is required, but a workspace manifest was found")
+                miette::bail!(
+                    "A packages manifest is required, but a workspace manifest was found"
+                );
             }
         }
     }
@@ -151,7 +153,9 @@ impl Manifest {
         match self {
             Manifest::Package(packages_manifest) => Ok(packages_manifest),
             Manifest::Workspace(_) => {
-                miette::bail!("A packages manifest is required, but a workspace manifest was found")
+                miette::bail!(
+                    "A packages manifest is required, but a workspace manifest was found"
+                );
             }
         }
     }

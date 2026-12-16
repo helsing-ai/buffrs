@@ -62,7 +62,7 @@ impl Package {
         }
 
         if manifest.package.is_none() {
-            bail!("failed to create package, manifest doesnt contain a package declaration")
+            bail!("failed to create package, manifest doesnt contain a package declaration");
         }
 
         let mut archive = tar::Builder::new(Vec::new());

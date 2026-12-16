@@ -751,7 +751,7 @@ impl Publisher {
                         "unexpected dependency manifest type found for {}",
                         local_dep.package
                     );
-                    bail!("remote dependency manifest found at an unexpected place")
+                    bail!("remote dependency manifest found at an unexpected place");
                 }
             }
         }
