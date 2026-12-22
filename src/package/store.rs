@@ -134,8 +134,8 @@ impl PackageStore {
     /// # Arguments
     ///
     /// * `package` - The package to unpack
-    /// * `preserve_mtime` - If `true`, restores the modification times recorded in the tarball,
-    ///   otherwise files are stamped with the current time
+    /// * `set_mtime` - If `true`, stamps files with the current time, otherwise restores the
+    ///   modification times recorded in the tarball
     ///
     /// # Errors
     ///
@@ -143,10 +143,10 @@ impl PackageStore {
     /// - The tarball extraction fails
     /// - The target directory cannot be created
     /// - File permissions prevent writing
-    pub async fn unpack(&self, package: &Package, preserve_mtime: bool) -> miette::Result<()> {
+    pub async fn unpack(&self, package: &Package, set_mtime: bool) -> miette::Result<()> {
         let pkg_dir = self.locate(package.name());
 
-        package.unpack(&pkg_dir, preserve_mtime).await?;
+        package.unpack(&pkg_dir, set_mtime).await?;
 
         tracing::debug!(
             "unpacked {}@{} into {}",

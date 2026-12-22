@@ -147,10 +147,10 @@ impl VirtualFileSystem {
                             .build()
                             .unwrap();
                         runtime
-                            .block_on(actual.unpack(&actual_vfs.root(), true))
+                            .block_on(actual.unpack(&actual_vfs.root(), false))
                             .expect("package could not be unpacked");
                         runtime
-                            .block_on(expected.unpack(&expected_vfs.root(), true))
+                            .block_on(expected.unpack(&expected_vfs.root(), false))
                             .expect("package could not be unpacked");
                         actual_vfs.verify_against(expected_vfs.root());
                     }
