@@ -131,12 +131,6 @@ impl PackageStore {
     /// Extracts the contents of a package (`.tgz` tarball) into `proto/vendor/<package_name>/`.
     /// This makes the package's protobuf files available for use as a dependency.
     ///
-    /// # Arguments
-    ///
-    /// * `package` - The package to unpack
-    /// * `set_mtime` - If `true`, stamps files with the current time, otherwise restores the
-    ///   modification times recorded in the tarball
-    ///
     /// # Errors
     ///
     /// Returns an error if:
