@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env::current_dir,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use bytes::Bytes;
@@ -394,6 +395,79 @@ impl PackageStore {
     pub async fn populated_files(&self, manifest: &PackageManifest) -> Vec<PathBuf> {
         self.collect(&self.populated_path(manifest), true).await
     }
+
+    /// Records the contents and modification time of every vendored file
+    pub(crate) async fn snapshot_vendor(&self) -> VendorSnapshot {
+        let mut files = HashMap::new();
+
+        for path in files_in(&self.proto_vendor_path()) {
+            let (Ok(contents), Ok(metadata)) = (fs::read(&path).await, fs::metadata(&path).await)
+            else {
+                continue;
+            };
+
+            if let Ok(mtime) = metadata.modified() {
+                files.insert(path, (contents, mtime));
+            }
+        }
+
+        VendorSnapshot(files)
+    }
+
+    /// Stamps the vendored files of a package that are new or changed since `snapshot` with
+    /// the current time and restores the previous modification time of unchanged ones
+    pub(crate) async fn restamp(
+        &self,
+        package: &PackageName,
+        snapshot: &VendorSnapshot,
+    ) -> miette::Result<()> {
+        let now = SystemTime::now();
+
+        for path in files_in(&self.locate(package)) {
+            let contents = fs::read(&path).await.into_diagnostic()?;
+
+            let mtime = match snapshot.0.get(&path) {
+                Some((previous, mtime)) if *previous == contents => *mtime,
+                _ => now,
+            };
+
+            set_file_mtime(&path, mtime)
+                .into_diagnostic()
+                .wrap_err_with(|| {
+                    miette!("failed to set the modification time of {}", path.display())
+                })?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Contents and modification times of vendored files, keyed by path
+pub(crate) struct VendorSnapshot(HashMap<PathBuf, (Vec<u8>, SystemTime)>);
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.into_path())
+        .collect()
+}
+
+fn set_file_mtime(path: &Path, mtime: SystemTime) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+
+    // Unpacked files are read-only, which Windows refuses to open for writing
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+
+    options.open(path)?.set_modified(mtime)
 }
 
 pub struct Entry {

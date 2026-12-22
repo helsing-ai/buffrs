@@ -56,6 +56,7 @@ pub struct InstallationContext {
     store: PackageStore,
     lock: Lockfile,
     preserve_mtime: bool,
+    set_mtime: bool,
     network_mode: NetworkMode,
 }
 
@@ -64,6 +65,7 @@ impl InstallationContext {
     pub async fn new(
         cwd: impl AsRef<Path>,
         preserve_mtime: bool,
+        set_mtime: bool,
         network_mode: NetworkMode,
     ) -> miette::Result<Self> {
         let cwd = cwd.as_ref().to_path_buf();
@@ -83,6 +85,7 @@ impl InstallationContext {
             store,
             lock,
             preserve_mtime,
+            set_mtime,
             network_mode,
         })
     }
@@ -99,10 +102,14 @@ impl InstallationContext {
     }
 
     /// Creates a new installation context rooted at the current working directory
-    pub async fn cwd(preserve_mtime: bool, network_mode: NetworkMode) -> miette::Result<Self> {
+    pub async fn cwd(
+        preserve_mtime: bool,
+        set_mtime: bool,
+        network_mode: NetworkMode,
+    ) -> miette::Result<Self> {
         let cwd = std::env::current_dir().into_diagnostic()?;
 
-        Self::new(cwd, preserve_mtime, network_mode).await
+        Self::new(cwd, preserve_mtime, set_mtime, network_mode).await
     }
 }
 
@@ -119,7 +126,9 @@ impl Install for Manifest {
 #[async_trait]
 impl Install for PackagesManifest {
     async fn install(&self, ctx: &InstallationContext) -> miette::Result<Vec<LockedPackage>> {
-        // 1. Clear the package store
+        // 1. Clear the package store, remembering what it held for restamping
+        let snapshot = ctx.store.snapshot_vendor().await;
+
         ctx.store.clear().await?;
 
         // 2. Install the current package
@@ -183,6 +192,10 @@ impl Install for PackagesManifest {
                 .unpack(&package)
                 .await
                 .wrap_err_with(|| format!("failed to unpack package {}", package.name()))?;
+
+            if ctx.set_mtime {
+                ctx.store.restamp(package.name(), &snapshot).await?;
+            }
 
             tracing::info!("installed {}@{}", dependency.name, package.version());
         }
@@ -441,6 +454,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(lockfile),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Online,
             };
 
@@ -474,6 +488,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(PackageLockfile::default()),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Online,
             };
 
@@ -508,6 +523,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(PackageLockfile::default()),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Offline,
             };
 

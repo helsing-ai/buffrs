@@ -313,11 +313,16 @@ pub async fn publish(
 /// # Arguments
 ///
 /// * `preserve_mtime` - If true, local dependencies preserve their modification time
+/// * `set_mtime` - If true, new or changed vendored files get the installation time as mtime
 /// * `network_mode` - Controls whether network requests are allowed
-pub async fn install(preserve_mtime: bool, network_mode: NetworkMode) -> miette::Result<()> {
+pub async fn install(
+    preserve_mtime: bool,
+    set_mtime: bool,
+    network_mode: NetworkMode,
+) -> miette::Result<()> {
     let manifest = Manifest::load().await?;
 
-    let ctx = InstallationContext::cwd(preserve_mtime, network_mode).await?;
+    let ctx = InstallationContext::cwd(preserve_mtime, set_mtime, network_mode).await?;
 
     manifest.install(&ctx).await?;
 
