@@ -161,7 +161,7 @@ impl Install for PackagesManifest {
 
                     let package = store.release(&manifest, ctx.preserve_local_mtime).await?;
 
-                    // Stamping would discard the source mtimes that were just packaged
+                    // Keep the source mtimes if requested
                     (package, ctx.set_mtime && !ctx.preserve_local_mtime)
                 }
                 // 4.b. Install remote dependencies by downloading

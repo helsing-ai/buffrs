@@ -144,10 +144,7 @@ impl Package {
         Ok(Self { manifest, tgz })
     }
 
-    /// Unpack a package to a specific path.
-    ///
-    /// Stamps files with the current time if `set_mtime` is set, otherwise restores the
-    /// modification times recorded in the package.
+    /// Unpack a package to a specific path, optionally stamping files with the current time.
     pub async fn unpack(&self, path: &Path, set_mtime: bool) -> miette::Result<()> {
         let mut tar = Vec::new();
         let mut gz = flate2::read::GzDecoder::new(self.tgz.clone().reader());

@@ -114,7 +114,7 @@ enum Command {
         /// Note: This overrides the version in the manifest.
         #[clap(long)]
         set_version: Option<Version>,
-        /// Preserve the modification time of files when creating a package.
+        /// Indicate whether access time information is preserved when creating a package.
         #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
         #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = false)]
@@ -140,7 +140,7 @@ enum Command {
         /// Note: This overrides the version in the manifest.
         #[clap(long)]
         set_version: Option<Version>,
-        /// Preserve the modification time of files when creating a package.
+        /// Indicate whether access time information is preserved when creating a package.
         #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
         #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = false)]
@@ -149,15 +149,12 @@ enum Command {
 
     /// Installs dependencies
     Install {
-        /// Preserve the modification time of files when installing a local dependency.
+        /// Indicate whether access time information is preserved when installing a local.
         #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
         #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = true)]
         preserve_local_mtime: bool,
-        /// Set the modification time of installed files to the time of installation.
-        ///
-        /// Lets cargo detect reinstalled files through `cargo:rerun-if-changed`. Local
-        /// dependencies are only affected if `--preserve-local-mtime=false` is given.
+        /// Indicate whether installed files are stamped with the installation time.
         #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
         #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = true)]

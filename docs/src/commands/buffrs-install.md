@@ -4,7 +4,7 @@ Downloads and installs dependencies specified in the manifest.
 
 ### Synopsis
 
-`buffrs install [--offline] [--preserve-local-mtime[=<BOOL>]] [--set-mtime[=<BOOL>]]`
+`buffrs install [--offline] [--preserve-local-mtime] [--set-mtime]`
 
 ### Description
 
@@ -70,15 +70,11 @@ using the `BUFFRS_CACHE` environment variable (see
 
 #### `--preserve-local-mtime`
 
-Preserve the modification time of files when installing a local dependency.
-Defaults to `true`, use `--preserve-local-mtime=false` to disable.
+Preserve access time information when installing a local dependency. Defaults to
+`true`.
 
 #### `--set-mtime`
 
-Set the modification time of installed files to the time of installation, so that
-cargo detects reinstalled files through `cargo:rerun-if-changed`. Defaults to
-`true`, use `--set-mtime=false` to keep the modification times recorded in the
-package.
-
-Local dependencies keep the modification time of their source files, unless
-`--preserve-local-mtime=false` is given.
+Set the modification time of installed files to the time of installation.
+Defaults to `true`. For local dependencies, `--preserve-local-mtime` takes
+precedence.

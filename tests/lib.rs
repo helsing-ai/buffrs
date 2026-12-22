@@ -238,7 +238,7 @@ pub mod utils {
         fs::metadata(path).unwrap().modified().unwrap()
     }
 
-    /// Set the modification time of a (writable) file.
+    /// Set the modification time of a file.
     pub fn set_mtime(path: impl AsRef<Path>, mtime: SystemTime) {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(mtime).unwrap();

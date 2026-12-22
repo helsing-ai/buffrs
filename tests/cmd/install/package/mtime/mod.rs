@@ -6,7 +6,7 @@ use crate::{
     with_test_registry,
 };
 
-/// An mtime which is clearly distinguishable from the time of installation.
+/// An mtime well before the installation.
 fn past() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
 }
