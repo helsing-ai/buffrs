@@ -137,10 +137,10 @@ impl PackageStore {
     /// - The tarball extraction fails
     /// - The target directory cannot be created
     /// - File permissions prevent writing
-    pub async fn unpack(&self, package: &Package) -> miette::Result<()> {
+    pub async fn unpack(&self, package: &Package, set_mtime: bool) -> miette::Result<()> {
         let pkg_dir = self.locate(package.name());
 
-        package.unpack(&pkg_dir).await?;
+        package.unpack(&pkg_dir, set_mtime).await?;
 
         tracing::debug!(
             "unpacked {}@{} into {}",

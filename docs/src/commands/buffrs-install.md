@@ -4,7 +4,7 @@ Downloads and installs dependencies specified in the manifest.
 
 ### Synopsis
 
-`buffrs install [--offline] [--preserve-local-mtime]`
+`buffrs install [--offline] [--preserve-local-mtime] [--set-mtime]`
 
 ### Description
 
@@ -72,3 +72,9 @@ using the `BUFFRS_CACHE` environment variable (see
 
 Preserve access time information when installing a local dependency. Defaults to
 `true`.
+
+#### `--set-mtime`
+
+Set the modification time of installed files to the time of installation.
+Defaults to `true`. For local dependencies, `--preserve-local-mtime` takes
+precedence.

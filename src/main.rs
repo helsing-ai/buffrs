@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use miette::{WrapErr, miette};
 use semver::Version;
 
@@ -115,7 +115,8 @@ enum Command {
         #[clap(long)]
         set_version: Option<Version>,
         /// Indicate whether access time information is preserved when creating a package.
-        #[clap(long)]
+        #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
+        #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = false)]
         preserve_mtime: bool,
     },
@@ -140,17 +141,24 @@ enum Command {
         #[clap(long)]
         set_version: Option<Version>,
         /// Indicate whether access time information is preserved when creating a package.
-        #[clap(long)]
-        #[arg(default_value_t = true)]
+        #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
+        #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        #[arg(default_value_t = false)]
         preserve_mtime: bool,
     },
 
     /// Installs dependencies
     Install {
         /// Indicate whether access time information is preserved when installing a local.
-        #[clap(long)]
+        #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
+        #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         #[arg(default_value_t = true)]
         preserve_local_mtime: bool,
+        /// Indicate whether installed files are stamped with the installation time.
+        #[clap(long, value_name = "BOOL", action = ArgAction::Set)]
+        #[arg(num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        #[arg(default_value_t = true)]
+        set_mtime: bool,
         /// Do not make any network requests.
         ///
         /// All packages must be available in the local cache (or via BUFFRS_CACHE).
@@ -294,6 +302,7 @@ async fn main() -> miette::Result<()> {
         }
         Command::Install {
             preserve_local_mtime,
+            set_mtime,
             offline,
         } => {
             let network_mode = if offline {
@@ -301,7 +310,7 @@ async fn main() -> miette::Result<()> {
             } else {
                 NetworkMode::Online
             };
-            command::install(preserve_local_mtime, network_mode)
+            command::install(preserve_local_mtime, set_mtime, network_mode)
                 .await
                 .wrap_err(miette!("failed to install dependencies for `{package}`"))
         }
