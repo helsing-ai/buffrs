@@ -147,10 +147,10 @@ impl VirtualFileSystem {
                             .build()
                             .unwrap();
                         runtime
-                            .block_on(actual.unpack(&actual_vfs.root()))
+                            .block_on(actual.unpack(&actual_vfs.root(), true))
                             .expect("package could not be unpacked");
                         runtime
-                            .block_on(expected.unpack(&expected_vfs.root()))
+                            .block_on(expected.unpack(&expected_vfs.root(), true))
                             .expect("package could not be unpacked");
                         actual_vfs.verify_against(expected_vfs.root());
                     }
@@ -192,6 +192,7 @@ impl FileType {
 pub mod utils {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
 
     use walkdir::WalkDir;
 
@@ -230,5 +231,16 @@ pub mod utils {
         let src = src.as_ref();
         let target = dst.as_ref().join(src.file_name().unwrap());
         copy_dir_contents(src, &target);
+    }
+
+    /// Get the modification time of a file.
+    pub fn mtime(path: impl AsRef<Path>) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Set the modification time of a (writable) file.
+    pub fn set_mtime(path: impl AsRef<Path>, mtime: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(mtime).unwrap();
     }
 }

@@ -131,16 +131,22 @@ impl PackageStore {
     /// Extracts the contents of a package (`.tgz` tarball) into `proto/vendor/<package_name>/`.
     /// This makes the package's protobuf files available for use as a dependency.
     ///
+    /// # Arguments
+    ///
+    /// * `package` - The package to unpack
+    /// * `preserve_mtime` - If `true`, restores the modification times recorded in the tarball,
+    ///   otherwise files are stamped with the current time
+    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The tarball extraction fails
     /// - The target directory cannot be created
     /// - File permissions prevent writing
-    pub async fn unpack(&self, package: &Package) -> miette::Result<()> {
+    pub async fn unpack(&self, package: &Package, preserve_mtime: bool) -> miette::Result<()> {
         let pkg_dir = self.locate(package.name());
 
-        package.unpack(&pkg_dir).await?;
+        package.unpack(&pkg_dir, preserve_mtime).await?;
 
         tracing::debug!(
             "unpacked {}@{} into {}",

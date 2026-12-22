@@ -145,7 +145,10 @@ impl Package {
     }
 
     /// Unpack a package to a specific path.
-    pub async fn unpack(&self, path: &Path) -> miette::Result<()> {
+    ///
+    /// Restores the modification times recorded in the package if `preserve_mtime` is set,
+    /// otherwise files are stamped with the current time.
+    pub async fn unpack(&self, path: &Path, preserve_mtime: bool) -> miette::Result<()> {
         let mut tar = Vec::new();
         let mut gz = flate2::read::GzDecoder::new(self.tgz.clone().reader());
 
@@ -154,6 +157,7 @@ impl Package {
             .wrap_err(miette!("failed to decompress package {}", self.name()))?;
 
         let mut tar = tar::Archive::new(Bytes::from(tar).reader());
+        tar.set_preserve_mtime(preserve_mtime);
 
         fs::remove_dir_all(path).await.ok();
 

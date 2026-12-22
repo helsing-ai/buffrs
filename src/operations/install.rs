@@ -56,6 +56,7 @@ pub struct InstallationContext {
     store: PackageStore,
     lock: Lockfile,
     preserve_mtime: bool,
+    set_mtime: bool,
     network_mode: NetworkMode,
 }
 
@@ -64,6 +65,7 @@ impl InstallationContext {
     pub async fn new(
         cwd: impl AsRef<Path>,
         preserve_mtime: bool,
+        set_mtime: bool,
         network_mode: NetworkMode,
     ) -> miette::Result<Self> {
         let cwd = cwd.as_ref().to_path_buf();
@@ -83,6 +85,7 @@ impl InstallationContext {
             store,
             lock,
             preserve_mtime,
+            set_mtime,
             network_mode,
         })
     }
@@ -99,10 +102,14 @@ impl InstallationContext {
     }
 
     /// Creates a new installation context rooted at the current working directory
-    pub async fn cwd(preserve_mtime: bool, network_mode: NetworkMode) -> miette::Result<Self> {
+    pub async fn cwd(
+        preserve_mtime: bool,
+        set_mtime: bool,
+        network_mode: NetworkMode,
+    ) -> miette::Result<Self> {
         let cwd = std::env::current_dir().into_diagnostic()?;
 
-        Self::new(cwd, preserve_mtime, network_mode).await
+        Self::new(cwd, preserve_mtime, set_mtime, network_mode).await
     }
 }
 
@@ -145,14 +152,17 @@ impl Install for PackagesManifest {
         let mut remote: HashMap<PackageName, ResolvedRemotePackage> = HashMap::new();
 
         for dependency in dependencies {
-            let package = match dependency.node.source {
+            let (package, preserve_mtime) = match dependency.node.source {
                 // 4.a. Install local dependencies by publishing and unpacking
                 DependencySource::Local { path } => {
                     let manifest = Manifest::require_package_manifest(&path).await?;
 
                     let store = PackageStore::open(path).await?;
 
-                    store.release(&manifest, ctx.preserve_mtime).await?
+                    let package = store.release(&manifest, ctx.preserve_mtime).await?;
+
+                    // The source files already carry a meaningful mtime, so keep it if requested
+                    (package, ctx.preserve_mtime || !ctx.set_mtime)
                 }
                 // 4.b. Install remote dependencies by downloading
                 DependencySource::Remote {
@@ -175,12 +185,12 @@ impl Install for PackagesManifest {
                         },
                     );
 
-                    installed
+                    (installed, !ctx.set_mtime)
                 }
             };
 
             ctx.store
-                .unpack(&package)
+                .unpack(&package, preserve_mtime)
                 .await
                 .wrap_err_with(|| format!("failed to unpack package {}", package.name()))?;
 
@@ -441,6 +451,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(lockfile),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Online,
             };
 
@@ -474,6 +485,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(PackageLockfile::default()),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Online,
             };
 
@@ -508,6 +520,7 @@ mod utils {
                 store: PackageStore::open(tmp.path()).await.unwrap(),
                 lock: Lockfile::Package(PackageLockfile::default()),
                 preserve_mtime: false,
+                set_mtime: false,
                 network_mode: NetworkMode::Offline,
             };
 
