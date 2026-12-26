@@ -94,12 +94,7 @@ impl Artifactory {
         tracing::debug!("  registry: {}", self.registry);
 
         // First retrieve all packages matching the given name
-        let search_query_url: Url = {
-            let mut url = self.registry.clone();
-            url.set_path("artifactory/api/search/artifact");
-            url.set_query(Some(&format!("name={name}&repos={repository}")));
-            url.into()
-        };
+        let search_query_url = search_url(&self.registry, &repository, &name);
 
         tracing::debug!("search query URL: {}", search_query_url);
 
@@ -460,6 +455,18 @@ impl Artifactory {
     }
 }
 
+/// Builds the URL of the artifact search endpoint for a package
+fn search_url(registry: &RegistryUri, repository: &str, name: &PackageName) -> Url {
+    let mut url: Url = registry.clone().into();
+    let path = format!(
+        "{}/api/search/artifact",
+        registry.path().trim_end_matches('/')
+    );
+    url.set_path(&path);
+    url.set_query(Some(&format!("name={name}&repos={repository}")));
+    url
+}
+
 /// Extracts the version from an artifact URI ending in `{name}-{version}.tgz`
 ///
 /// Returns `None` for artifacts that don't belong to `name`. Versions may contain
@@ -560,6 +567,33 @@ mod tests {
             "foo-latest.tgz",
         ] {
             assert_eq!(version_of(artifact), None, "{artifact}");
+        }
+    }
+
+    #[test]
+    fn search_url_is_relative_to_registry_path() {
+        for (registry, expected) in [
+            (
+                "https://org.jfrog.io/artifactory",
+                "/artifactory/api/search/artifact",
+            ),
+            (
+                "https://host/artifactory/",
+                "/artifactory/api/search/artifact",
+            ),
+            ("https://host", "/api/search/artifact"),
+            (
+                "https://host/some/registry",
+                "/some/registry/api/search/artifact",
+            ),
+        ] {
+            let url = search_url(
+                &registry.parse().unwrap(),
+                "repo",
+                &PackageName::unchecked("foo"),
+            );
+            assert_eq!(url.path(), expected, "{registry}");
+            assert_eq!(url.query(), Some("name=foo&repos=repo"), "{registry}");
         }
     }
 }

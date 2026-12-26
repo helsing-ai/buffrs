@@ -35,7 +35,7 @@ async fn test_registry(
     };
     let app = Router::new()
         // Artifactory-compatible artifact search endpoint (must be registered before the wildcard)
-        .route("/artifactory/api/search/artifact", get(search_artifacts))
+        .route("/registry/api/search/artifact", get(search_artifacts))
         .route("/{*path}", get(get_package).put(put_package))
         .with_state(state);
     axum::serve(listener, app)
