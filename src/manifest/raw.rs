@@ -324,7 +324,9 @@ impl TryFrom<RawManifest> for WorkspaceManifest {
         }
 
         match raw.workspace() {
-            None => bail!("Manifest has no workspace manifest"),
+            None => {
+                bail!("Manifest has no workspace manifest");
+            }
             Some(workspace_manifest) => Ok(WorkspaceManifest::builder()
                 .workspace(workspace_manifest.clone())
                 .build()),
