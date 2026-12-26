@@ -20,7 +20,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use miette::{Context, IntoDiagnostic, bail, miette};
+use miette::{Context, IntoDiagnostic, bail, ensure, miette};
 use semver::Version;
 use tokio::fs;
 
@@ -247,6 +247,26 @@ impl Package {
             .version
     }
 
+    /// Validates that a registry answered a download with the requested package
+    ///
+    /// Call this before caching or installing the package.
+    pub fn validate_request(&self, name: &PackageName, version: &Version) -> miette::Result<()> {
+        let Some(served) = &self.manifest.package else {
+            bail!(
+                "requested {name}@{version} but the registry served an archive without a package declaration"
+            );
+        };
+
+        ensure!(
+            served.name == *name && served.version == *version,
+            "requested {name}@{version} but the registry served {}@{}",
+            served.name,
+            served.version
+        );
+
+        Ok(())
+    }
+
     /// Digest calculates the digest based on the downloaded package bytes
     pub fn digest(&self, algorithm: DigestAlgorithm) -> Digest {
         algorithm.digest(&self.tgz)
@@ -269,4 +289,21 @@ impl TryFrom<Bytes> for Package {
     fn try_from(tgz: Bytes) -> Result<Self, Self::Error> {
         Package::parse(tgz)
     }
+}
+
+#[test]
+fn rejects_download_without_package_declaration() {
+    let package = Package {
+        manifest: PackagesManifest::builder()
+            .dependencies(Default::default())
+            .build(),
+        tgz: Bytes::new(),
+    };
+
+    let result = package.validate_request(&PackageName::unchecked("lib"), &Version::new(1, 0, 0));
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "requested lib@1.0.0 but the registry served an archive without a package declaration"
+    );
 }

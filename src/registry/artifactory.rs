@@ -21,7 +21,7 @@ use crate::{
 };
 use miette::{Context, IntoDiagnostic, ensure, miette};
 use reqwest::{Body, Method, Response};
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::Deserialize;
 use url::Url;
 
@@ -82,24 +82,19 @@ impl Artifactory {
             .map(|_| ())
     }
 
-    /// Retrieves the latest version of a package by querying artifactory. Returns an error if no artifact could be found
-    pub async fn get_latest_version(
+    /// Lists all available versions of a package from artifactory, sorted descending
+    pub async fn list_versions(
         &self,
         repository: String,
         name: PackageName,
-    ) -> miette::Result<Version> {
-        tracing::debug!("Artifactory::get_latest_version() called");
+    ) -> miette::Result<Vec<Version>> {
+        tracing::debug!("Artifactory::list_versions() called");
         tracing::debug!("  package name: {}", name);
         tracing::debug!("  repository: {}", repository);
         tracing::debug!("  registry: {}", self.registry);
 
         // First retrieve all packages matching the given name
-        let search_query_url: Url = {
-            let mut url = self.registry.clone();
-            url.set_path("artifactory/api/search/artifact");
-            url.set_query(Some(&format!("name={name}&repos={repository}")));
-            url.into()
-        };
+        let search_query_url = search_url(&self.registry, &repository, &name);
 
         tracing::debug!("search query URL: {}", search_query_url);
 
@@ -139,63 +134,93 @@ impl Artifactory {
             ))?;
 
         tracing::debug!(
-            "found {} artifacts matching the name: {:?}",
-            parsed_response.results.len(),
-            parsed_response
+            "found {} artifacts matching the name",
+            parsed_response.results.len()
         );
 
-        // Then from all package names retrieved from artifactory, extract the highest version number
+        // From the package names retrieved from artifactory, list the versions
         tracing::debug!("extracting version numbers from artifact URIs");
-        let highest_version = parsed_response
+        let mut versions: Vec<Version> = parsed_response
             .results
             .iter()
             .filter_map(|artifact_search_result| {
                 let uri = artifact_search_result.to_owned().uri;
                 tracing::debug!("  processing artifact URI: {}", uri);
 
-                let full_artifact_name = uri
-                    .split('/')
-                    .next_back()
-                    .map(|name_tgz| name_tgz.trim_end_matches(".tgz"));
+                let version = artifact_version(&uri, &name);
 
-                if let Some(artifact_name) = full_artifact_name {
-                    tracing::debug!("    artifact name: {}", artifact_name);
-                }
-
-                let artifact_version = full_artifact_name
-                    .and_then(|name| name.split('-').next_back())
-                    .and_then(|version_str| {
-                        tracing::debug!("    parsing version string: {}", version_str);
-                        Version::parse(version_str).ok()
-                    });
-
-                // we double check that the artifact name matches exactly
-                let expected_artifact_name =
-                    artifact_version.clone().map(|av| format!("{name}-{av}"));
-                if full_artifact_name.is_some_and(|actual| {
-                    expected_artifact_name.is_some_and(|expected| expected == actual)
-                }) {
-                    if let Some(ref version) = artifact_version {
-                        tracing::debug!("    valid version found: {}", version);
+                match &version {
+                    Some(version) => tracing::debug!("    valid version found: {}", version),
+                    None => {
+                        tracing::debug!("    artifact name doesn't match expected format, skipping")
                     }
-                    artifact_version
-                } else {
-                    tracing::debug!("    artifact name doesn't match expected format, skipping");
-                    None
                 }
+
+                version
             })
-            .max();
+            .collect();
 
-        tracing::debug!("highest version for artifact: {:?}", highest_version);
-
-        highest_version.ok_or_else(|| {
-            tracing::error!("no version could be found for package {} in repository {}", name, repository);
-            miette!("no version could be found on artifactory for this artifact name. Does it exist in this registry and repository?")
-        })
+        versions.sort_unstable_by(|a, b| b.cmp(a)); // descending
+        tracing::debug!("found {} valid versions", versions.len());
+        Ok(versions)
     }
 
-    /// Downloads a package from artifactory
-    pub async fn download(&self, dependency: Dependency) -> miette::Result<Package> {
+    /// Resolves the highest available version of a package satisfying all of `reqs`
+    ///
+    /// Returns the chosen version alongside the full descending version list, so the
+    /// caller can attach `available_versions` to a `NoCompatibleVersion` diagnostic.
+    /// A registry failure is an `Err`; "nothing satisfies the constraints" is
+    /// `Ok((None, versions))`.
+    pub async fn resolve_version_for_all(
+        &self,
+        repository: String,
+        name: PackageName,
+        reqs: &[VersionReq],
+    ) -> miette::Result<(Option<Version>, Vec<Version>)> {
+        let versions = self.list_versions(repository, name).await?;
+
+        // `list_versions` is sorted descending, so the first match is the highest.
+        let chosen = versions
+            .iter()
+            .find(|v| reqs.iter().all(|r| r.matches(v)))
+            .cloned();
+
+        Ok((chosen, versions))
+    }
+
+    /// Retrieves the latest version of a package by querying artifactory
+    ///
+    /// Pre-releases are only considered if no stable version has been published.
+    pub async fn get_latest_version(
+        &self,
+        repository: String,
+        name: PackageName,
+    ) -> miette::Result<Version> {
+        tracing::debug!("Artifactory::get_latest_version() called");
+        let versions = self.list_versions(repository.clone(), name.clone()).await?;
+
+        // `list_versions` is sorted descending, so the first match is the highest.
+        versions
+            .iter()
+            .find(|v| v.pre.is_empty())
+            .or_else(|| versions.first())
+            .cloned()
+            .ok_or_else(|| {
+                tracing::error!(
+                    "no version could be found for package {} in repository {}",
+                    name,
+                    repository
+                );
+                miette!("no version could be found on artifactory for this artifact name. Does it exist in this registry and repository?")
+            })
+    }
+
+    /// Downloads a specific version of a package from artifactory
+    pub async fn download(
+        &self,
+        dependency: Dependency,
+        version: &Version,
+    ) -> miette::Result<Package> {
         tracing::debug!("Artifactory::download() called");
         tracing::debug!("  package name: {}", dependency.package);
 
@@ -212,12 +237,9 @@ impl Artifactory {
 
         tracing::debug!("  registry: {}", manifest.registry);
         tracing::debug!("  repository: {}", manifest.repository);
-        tracing::debug!("  version requirement: {}", manifest.version);
+        tracing::debug!("  resolved version: {}", version);
 
         let artifact_url = {
-            let version = super::dependency_version_string(&dependency)?;
-            tracing::debug!("  resolved version: {}", version);
-
             let path = manifest.registry.path().to_owned();
 
             let mut url = manifest.registry.clone();
@@ -233,10 +255,23 @@ impl Artifactory {
 
         tracing::debug!("sending GET request to download package");
         let download_start = std::time::Instant::now();
-        let response = self.new_request(Method::GET, artifact_url).send().await?;
+        let response = self
+            .new_request(Method::GET, artifact_url)
+            .0
+            .send()
+            .await
+            .into_diagnostic()?;
         tracing::debug!("received response from artifactory");
 
-        let response: reqwest::Response = response.0;
+        ensure!(
+            response.status() != reqwest::StatusCode::NOT_FOUND,
+            "version {} of {} was not found in repository {}",
+            version,
+            dependency.package,
+            manifest.repository
+        );
+
+        let response = ValidatedResponse::try_from(response)?.0;
 
         let headers = response.headers();
         let content_type = headers
@@ -413,6 +448,34 @@ impl Artifactory {
     }
 }
 
+/// Builds the URL of the artifact search endpoint for a package
+fn search_url(registry: &RegistryUri, repository: &str, name: &PackageName) -> Url {
+    let mut url: Url = registry.clone().into();
+    let path = format!(
+        "{}/api/search/artifact",
+        registry.path().trim_end_matches('/')
+    );
+    url.set_path(&path);
+    url.set_query(Some(&format!("name={name}&repos={repository}")));
+    url
+}
+
+/// Extracts the version from an artifact URI ending in `{name}-{version}.tgz`
+///
+/// Returns `None` for artifacts that don't belong to `name`. Versions may contain
+/// hyphens (`1.1.0-rc.1`), so this strips the known name instead of splitting on
+/// the last hyphen.
+fn artifact_version(uri: &str, name: &PackageName) -> Option<Version> {
+    let version = uri
+        .rsplit('/')
+        .next()?
+        .strip_suffix(".tgz")?
+        .strip_prefix(&**name)?
+        .strip_prefix('-')?;
+
+    Version::parse(version).ok()
+}
+
 struct RequestBuilder(reqwest::RequestBuilder);
 
 impl RequestBuilder {
@@ -467,4 +530,63 @@ struct ArtifactSearchResponse {
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 struct ArtifactSearchResult {
     uri: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version_of(artifact: &str) -> Option<String> {
+        let uri = format!("http://host/artifactory/api/storage/repo/foo/{artifact}");
+        artifact_version(&uri, &PackageName::unchecked("foo")).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn artifact_version_parses_stable_and_prerelease() {
+        for version in ["1.0.0", "1.0.0-rc.1", "1.1.0-alphamatthew-pro0004"] {
+            assert_eq!(
+                version_of(&format!("foo-{version}.tgz")).as_deref(),
+                Some(version)
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_version_skips_other_artifacts() {
+        for artifact in [
+            "foo-bar-1.0.0.tgz",
+            "foobar-1.0.0.tgz",
+            "foo-1.0.0-rc.1.tgz.sha256",
+            "foo-latest.tgz",
+        ] {
+            assert_eq!(version_of(artifact), None, "{artifact}");
+        }
+    }
+
+    #[test]
+    fn search_url_is_relative_to_registry_path() {
+        for (registry, expected) in [
+            (
+                "https://org.jfrog.io/artifactory",
+                "/artifactory/api/search/artifact",
+            ),
+            (
+                "https://host/artifactory/",
+                "/artifactory/api/search/artifact",
+            ),
+            ("https://host", "/api/search/artifact"),
+            (
+                "https://host/some/registry",
+                "/some/registry/api/search/artifact",
+            ),
+        ] {
+            let url = search_url(
+                &registry.parse().unwrap(),
+                "repo",
+                &PackageName::unchecked("foo"),
+            );
+            assert_eq!(url.path(), expected, "{registry}");
+            assert_eq!(url.query(), Some("name=foo&repos=repo"), "{registry}");
+        }
+    }
 }

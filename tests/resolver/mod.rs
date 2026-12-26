@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use buffrs::{
     credentials::Credentials,
     io::File,
+    lock::{LockedPackage, Lockfile, PackageLockfile},
     manifest::{Dependency, LocalDependencyManifest, PackageManifest, PackagesManifest},
     operations::install::NetworkMode,
-    package::{PackageName, PackageType},
+    package::{Package, PackageName, PackageType},
+    registry::RegistryUri,
     resolver::{DependencyGraph, DependencyNode, DependencySource},
 };
 use semver::{Version, VersionReq};
@@ -824,6 +826,7 @@ fn build_test_graph(nodes: Vec<(PackageName, Vec<PackageName>)>) -> DependencyGr
                 },
                 dependencies,
                 version: VersionReq::STAR,
+                resolved_version: None,
             },
         );
     }
@@ -1102,6 +1105,7 @@ fn test_topo_sort_detects_cycle() {
             },
             dependencies: vec!["b".parse().expect("valid package name")],
             version: VersionReq::STAR,
+            resolved_version: None,
         },
     );
 
@@ -1115,6 +1119,7 @@ fn test_topo_sort_detects_cycle() {
             },
             dependencies: vec!["a".parse().expect("valid package name")],
             version: VersionReq::STAR,
+            resolved_version: None,
         },
     );
 
@@ -1145,4 +1150,165 @@ fn test_topo_sort_empty_graph() {
 
     let sorted = graph.topological_sort().expect("sort should succeed");
     assert_eq!(sorted.len(), 0);
+}
+
+/// Offline mode must fail before contacting the registry, including for the
+/// version lookup that a range needs when no lockfile entry satisfies it.
+#[tokio::test]
+async fn test_offline_unlocked_range_does_not_contact_registry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener address");
+
+    // Count connections and drop them, so that a request fails instead of hanging.
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let manifest = create_test_manifest(
+        "test-package",
+        PackageType::Lib,
+        vec![Dependency::new(
+            format!("http://{addr}/artifactory")
+                .parse()
+                .expect("valid registry"),
+            "test-repo".into(),
+            "remote-lib".parse().expect("valid package name"),
+            "^1.0.0".parse().expect("valid requirement"),
+        )],
+    );
+    let temp_dir = TempDir::new().expect("create temp dir");
+
+    let error = DependencyGraph::build(
+        &manifest,
+        temp_dir.path(),
+        &Credentials::default(),
+        None,
+        NetworkMode::Offline,
+    )
+    .await
+    .expect_err("an unlocked dependency cannot be resolved offline");
+
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "offline mode must not contact the registry"
+    );
+
+    let chain = error_chain_to_string(&error);
+    assert!(
+        chain.contains("cannot fetch remote-lib in offline mode (required: [^1.0.0])"),
+        "expected an offline error, got:\n{chain}"
+    );
+}
+
+/// The installer checks its own download too, so an install alone does not show that the resolver
+/// rejects an artifact that was replaced after it was locked.
+#[test]
+fn test_download_not_matching_lockfile_is_rejected() {
+    crate::with_test_registry(|url| {
+        let manifest = create_test_manifest("remote-lib", PackageType::Lib, vec![]);
+        let package = Package::create(manifest, Default::default(), false).expect("create package");
+        let registry: RegistryUri = url.parse().expect("valid registry");
+
+        crate::put_artifact(
+            &format!("{url}/test-repo/remote-lib/remote-lib-0.1.0.tgz"),
+            package.tgz.to_vec(),
+        );
+
+        let build = |locked: LockedPackage| {
+            let dependency = Dependency::new(
+                registry.clone(),
+                "test-repo".to_owned(),
+                "remote-lib".parse().expect("valid package name"),
+                VersionReq::parse("=0.1.0").expect("valid version"),
+            );
+            let manifest = create_test_manifest("root", PackageType::Lib, vec![dependency]);
+            let temp_dir = TempDir::new().expect("create temp dir");
+
+            crate::block_on(DependencyGraph::build(
+                &manifest,
+                temp_dir.path(),
+                &Credentials::default(),
+                Some(Lockfile::Package(PackageLockfile::from_iter([locked]))),
+                NetworkMode::Online,
+            ))
+        };
+
+        let matching = LockedPackage::lock(&package, registry.clone(), "test-repo".to_owned(), 1);
+        let mut replaced = matching.clone();
+        replaced.digest = format!("sha256:{}", "0".repeat(64)).parse().unwrap();
+
+        build(matching).expect("matching artifact is accepted");
+
+        let error = error_chain_to_string(&build(replaced).expect_err("expected an error"));
+        assert!(error.contains("digest mismatch"), "got: {error}");
+    });
+}
+
+/// Without a locked package there is no digest to compare, but the registry must still answer with
+/// the package that was requested.
+#[test]
+fn test_unlocked_download_of_another_package_is_rejected() {
+    crate::with_test_registry(|url| {
+        // Resolves remote-lib@=0.1.0 while the registry serves `artifact` in its place
+        let resolve = |artifact: Vec<u8>| {
+            crate::put_artifact(
+                &format!("{url}/test-repo/remote-lib/remote-lib-0.1.0.tgz"),
+                artifact,
+            );
+
+            let dependency = Dependency::new(
+                url.parse().expect("valid registry"),
+                "test-repo".to_owned(),
+                "remote-lib".parse().expect("valid package name"),
+                VersionReq::parse("=0.1.0").expect("valid version"),
+            );
+            let manifest = create_test_manifest("root", PackageType::Lib, vec![dependency]);
+            let temp_dir = TempDir::new().expect("create temp dir");
+
+            crate::block_on(DependencyGraph::build(
+                &manifest,
+                temp_dir.path(),
+                &Credentials::default(),
+                None,
+                NetworkMode::Online,
+            ))
+        };
+
+        let package = |name: &str, version: Version| {
+            let mut manifest = create_test_manifest(name, PackageType::Lib, vec![]);
+            manifest.package.as_mut().unwrap().version = version;
+            let package = Package::create(manifest, Default::default(), false);
+            package.expect("create package").tgz.to_vec()
+        };
+
+        resolve(package("remote-lib", Version::new(0, 1, 0))).expect("requested package");
+
+        for (artifact, served) in [
+            (
+                package("other-lib", Version::new(0, 1, 0)),
+                "other-lib@0.1.0",
+            ),
+            (
+                package("remote-lib", Version::new(0, 2, 0)),
+                "remote-lib@0.2.0",
+            ),
+        ] {
+            let error = resolve(artifact).expect_err("expected an error");
+            let error = error_chain_to_string(&error);
+            let expected = format!("requested remote-lib@0.1.0 but the registry served {served}");
+            assert!(error.contains(&expected), "got: {error}");
+        }
+    });
 }
