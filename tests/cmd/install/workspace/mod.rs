@@ -11,6 +11,7 @@ mod range_downgrade_diamond;
 mod range_incompatible_diamond;
 mod range_lockfile_reresolution;
 mod range_multi_level_tree;
+mod range_source_retraction;
 mod range_tilde_resolution;
 mod search_unavailable;
 
@@ -22,7 +23,7 @@ pub(super) fn publish_leaf_lib(
     name: &str,
     version: &str,
 ) {
-    publish_lib(cwd, buffrs_home, url, name, version, None);
+    publish_lib(cwd, buffrs_home, url, "test-repo", name, version, None);
 }
 
 /// Publishes a lib at `version` that depends on `dep_name@dep_req`.
@@ -39,19 +40,22 @@ pub(super) fn publish_lib_with_dep(
         cwd,
         buffrs_home,
         url,
+        "test-repo",
         name,
         version,
-        Some((dep_name, dep_req)),
+        Some(&format!("test-repo/{dep_name}@{dep_req}")),
     );
 }
 
-fn publish_lib(
+/// Publishes a lib to `repository`, optionally depending on `<repository>/<name>@<req>`.
+pub(super) fn publish_lib(
     cwd: &std::path::Path,
     buffrs_home: &std::path::Path,
     url: &str,
+    repository: &str,
     name: &str,
     version: &str,
-    dependency: Option<(&str, &str)>,
+    dependency: Option<&str>,
 ) {
     let dir = cwd.join(format!("{name}-v{version}"));
     std::fs::create_dir(&dir).unwrap();
@@ -78,14 +82,9 @@ fn publish_lib(
     )
     .unwrap();
 
-    if let Some((dep_name, dep_req)) = dependency {
+    if let Some(dependency) = dependency {
         crate::cli!()
-            .args([
-                "add",
-                "--registry",
-                url,
-                &format!("test-repo/{dep_name}@{dep_req}"),
-            ])
+            .args(["add", "--registry", url, dependency])
             .env("BUFFRS_HOME", buffrs_home)
             .current_dir(&dir)
             .assert()
@@ -93,7 +92,7 @@ fn publish_lib(
     }
 
     crate::cli!()
-        .args(["publish", "--registry", url, "--repository", "test-repo"])
+        .args(["publish", "--registry", url, "--repository", repository])
         .env("BUFFRS_HOME", buffrs_home)
         .current_dir(&dir)
         .assert()

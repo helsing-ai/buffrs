@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Models the source of a dependency
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DependencySource {
     /// A local dependencies, expressed by it's path
     Local {
@@ -233,11 +233,14 @@ impl DependencyGraph {
     }
 }
 
-/// A single edge contributing a `VersionReq` to a package's accumulated set.
+/// A single edge contributing a source and a `VersionReq` to a package's
+/// accumulated set.
 #[derive(Debug, Clone)]
 struct RequirementEdge {
     /// The contributing parent package, or `None` for a root manifest edge.
     from: Option<PackageName>,
+    /// Where this edge asks for the package to come from.
+    source: DependencySource,
     /// The version requirement carried by this edge. `VersionReq::STAR` for locals.
     req: VersionReq,
 }
@@ -247,8 +250,6 @@ struct GraphBuilder<'a> {
     nodes: HashMap<PackageName, DependencyNode>,
     /// Per-package accumulated requirement edges.
     requirements: HashMap<PackageName, Vec<RequirementEdge>>,
-    /// First-seen source for each package, used to detect local/remote conflicts.
-    sources: HashMap<PackageName, DependencySource>,
     /// FIFO of package names whose resolution must be (re-)attempted.
     worklist: VecDeque<PackageName>,
     base_path: PathBuf,
@@ -271,7 +272,6 @@ impl<'a> GraphBuilder<'a> {
         Self {
             nodes: HashMap::new(),
             requirements: HashMap::new(),
-            sources: HashMap::new(),
             worklist: VecDeque::new(),
             base_path,
             root_package_type,
@@ -291,7 +291,7 @@ impl<'a> GraphBuilder<'a> {
     ) -> miette::Result<()> {
         let name = dependency.package.clone();
 
-        let new_source = match &dependency.manifest {
+        let source = match &dependency.manifest {
             DependencyManifest::Local(local) => DependencySource::Local {
                 path: self.base_path.join(&local.path),
             },
@@ -301,11 +301,9 @@ impl<'a> GraphBuilder<'a> {
             },
         };
 
-        match self.sources.get(&name) {
-            Some(existing) => Self::ensure_source_kinds_match(&name, existing, &new_source)?,
-            None => {
-                self.sources.insert(name.clone(), new_source);
-            }
+        // Every recorded edge passed this check, so comparing against one is enough.
+        if let Some(existing) = self.requirements.get(&name).and_then(|e| e.first()) {
+            Self::ensure_source_kinds_match(&name, &existing.source, &source)?;
         }
 
         let req = match &dependency.manifest {
@@ -316,7 +314,11 @@ impl<'a> GraphBuilder<'a> {
         self.requirements
             .entry(name.clone())
             .or_default()
-            .push(RequirementEdge { from: parent, req });
+            .push(RequirementEdge {
+                from: parent,
+                source,
+                req,
+            });
 
         if self.needs_visit(&name) && !self.worklist.contains(&name) {
             self.worklist.push_back(name);
@@ -325,24 +327,38 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
-    /// True when `name` has no node yet, or its resolved version no longer
-    /// satisfies the (possibly just-extended) requirement set.
+    /// True when `name` has no node yet, its source is no longer requested, or its
+    /// resolved version no longer satisfies the (possibly just-changed) requirement
+    /// set.
     ///
     /// The conditional scheduling this drives is what makes the traversal
     /// terminate on cyclic graphs: a back-edge into an already-inserted node
     /// schedules no further work.
     fn needs_visit(&self, name: &PackageName) -> bool {
-        match self.nodes.get(name) {
-            None => true,
-            Some(node) => match &node.resolved_version {
-                // Locals carry no version; once resolved they never need revisiting.
-                None => false,
-                Some(version) => !self
-                    .requirements
-                    .get(name)
-                    .is_some_and(|edges| edges.iter().all(|e| e.req.matches(version))),
-            },
-        }
+        let (Some(node), Some(edges)) = (self.nodes.get(name), self.requirements.get(name)) else {
+            return true;
+        };
+
+        let source_requested = edges.iter().any(|e| e.source == node.source);
+        // Locals carry no version, so there is nothing to satisfy.
+        let version_satisfied = node
+            .resolved_version
+            .as_ref()
+            .is_none_or(|version| edges.iter().all(|e| e.req.matches(version)));
+
+        !source_requested || !version_satisfied
+    }
+
+    /// Returns where to fetch `name` from: its current source for as long as an edge
+    /// still asks for it, otherwise the source of the earliest remaining edge.
+    fn source_of(&self, name: &PackageName) -> &DependencySource {
+        let edges = &self.requirements[name];
+
+        self.nodes
+            .get(name)
+            .map(|node| &node.source)
+            .filter(|current| edges.iter().any(|e| e.source == **current))
+            .unwrap_or_else(|| &edges[0].source)
     }
 
     fn ensure_source_kinds_match(
@@ -395,13 +411,7 @@ impl<'a> GraphBuilder<'a> {
     }
 
     async fn resolve_one(&mut self, name: &PackageName) -> miette::Result<()> {
-        let source = self
-            .sources
-            .get(name)
-            .cloned()
-            .expect("source recorded by add_edge");
-
-        match source {
+        match self.source_of(name).clone() {
             DependencySource::Local { path } => self.resolve_local(name, &path).await,
             DependencySource::Remote {
                 registry,
@@ -528,12 +538,17 @@ impl<'a> GraphBuilder<'a> {
         chosen: Version,
         cached: Option<FileRequirement>,
     ) -> miette::Result<()> {
+        let source = DependencySource::Remote {
+            registry: registry.clone(),
+            repository: repository.to_string(),
+        };
+
         if let Some(existing) = self.nodes.get(name) {
-            if existing.resolved_version.as_ref() == Some(&chosen) {
+            if existing.resolved_version.as_ref() == Some(&chosen) && existing.source == source {
                 return Ok(());
             }
 
-            // The pick changed: everything the old version pulled in is no longer
+            // The pick changed: everything the old one pulled in is no longer
             // justified by this package.
             self.retract_contributions_from(name);
         }
@@ -587,10 +602,7 @@ impl<'a> GraphBuilder<'a> {
             DependencyNode {
                 name: name.clone(),
                 package_type,
-                source: DependencySource::Remote {
-                    registry: registry.clone(),
-                    repository: repository.to_string(),
-                },
+                source,
                 dependencies: manifest.get_dependency_package_names(),
                 version: exact_req(&chosen),
                 resolved_version: Some(chosen),
@@ -630,11 +642,11 @@ impl<'a> GraphBuilder<'a> {
 
                 if edges.is_empty() {
                     self.requirements.remove(&name);
-                    self.sources.remove(&name);
                     self.nodes.remove(&name);
                     frontier.push(name);
                 } else if self.needs_visit(&name) && !self.worklist.contains(&name) {
-                    // Still reachable, but the shrunken set no longer fits the pick.
+                    // Still reachable, but the shrunken set no longer fits the pick
+                    // or no longer asks for its source.
                     // We deliberately do not re-optimize upward.
                     self.worklist.push_back(name);
                 }
@@ -879,12 +891,9 @@ mod retraction_tests {
                 .or_default()
                 .push(RequirementEdge {
                     from: from.map(pkg),
+                    source: remote_source(),
                     req: req.parse().unwrap(),
                 });
-            builder
-                .sources
-                .entry(pkg(name))
-                .or_insert_with(remote_source);
         }
 
         for node in nodes {
@@ -929,7 +938,6 @@ mod retraction_tests {
         );
         for name in ["b", "c"] {
             assert!(!builder.requirements.contains_key(&pkg(name)));
-            assert!(!builder.sources.contains_key(&pkg(name)));
         }
 
         assert!(
@@ -1013,5 +1021,43 @@ mod retraction_tests {
             Some(Version::new(1, 5, 0)),
             "the existing pick is kept rather than re-optimized"
         );
+    }
+
+    /// A survivor must be re-resolved once nothing asks for its source any more,
+    /// even if its version still satisfies the remaining requirements.
+    #[test]
+    fn retraction_reschedules_survivor_whose_source_is_no_longer_requested() {
+        let other_source = DependencySource::Remote {
+            registry: "http://example.test/artifactory".parse().unwrap(),
+            repository: "other-repo".to_string(),
+        };
+        let credentials = Credentials::default();
+        let mut builder = builder(
+            &credentials,
+            &[
+                ("a", None, "^1.0.0"),
+                ("other", None, "^1.0.0"),
+                ("shared", Some("a"), "^1.0.0"),
+                ("shared", Some("other"), "^1.0.0"),
+            ],
+            vec![
+                node("a", "1.5.0", vec![pkg("shared")]),
+                node("other", "1.0.0", vec![pkg("shared")]),
+                node("shared", "1.0.0", vec![]),
+            ],
+        );
+        builder.requirements.get_mut(&pkg("shared")).unwrap()[1].source = other_source.clone();
+
+        assert!(!builder.needs_visit(&pkg("shared")));
+        assert_eq!(
+            builder.source_of(&pkg("shared")),
+            &remote_source(),
+            "the current source is kept while an edge asks for it"
+        );
+
+        builder.retract_contributions_from(&pkg("a"));
+
+        assert!(builder.worklist.contains(&pkg("shared")));
+        assert_eq!(builder.source_of(&pkg("shared")), &other_source);
     }
 }
