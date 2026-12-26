@@ -205,3 +205,26 @@ pub async fn with_authenticated_test_registry<F: FnOnce(&str, &str)>(f: F) {
     // run user code
     f(&url, token);
 }
+
+/// Downloads an artifact from the test registry, bypassing buffrs.
+pub fn get_artifact(url: &str) -> Bytes {
+    block_on(async {
+        let response = reqwest::get(url).await.unwrap();
+        response.error_for_status().unwrap().bytes().await.unwrap()
+    })
+}
+
+/// Uploads an artifact to the test registry, overwriting any existing one.
+///
+/// Unlike `buffrs publish`, this does not refuse to replace a published version.
+pub fn put_artifact(url: &str, artifact: Vec<u8>) {
+    block_on(async {
+        let request = reqwest::Client::new().put(url).body(artifact);
+        request.send().await.unwrap().error_for_status().unwrap();
+    })
+}
+
+/// Runs a future from within the blocking callback of `with_test_registry`.
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}

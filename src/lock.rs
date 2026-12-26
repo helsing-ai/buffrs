@@ -17,7 +17,7 @@ use std::{
     path::Path,
 };
 
-use miette::{Context, IntoDiagnostic, ensure};
+use miette::{Context, IntoDiagnostic, ensure, miette};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -223,11 +223,35 @@ impl LockedPackage {
 
         Ok(())
     }
+
+    /// Validates a package that was just downloaded from a registry
+    ///
+    /// Call this before caching or installing the package.
+    pub fn validate_download(&self, package: &Package) -> miette::Result<()> {
+        self.validate(package).map_err(|err| {
+            miette!(
+                help = format!(
+                    "the registry's copy of {name}@{version} differs from the one in {LOCKFILE}. \
+                     If this change is expected, remove its entry from {LOCKFILE} and run \
+                     `buffrs install` again",
+                    name = self.name,
+                    version = self.version,
+                ),
+                "{err}"
+            )
+            .wrap_err(format!(
+                "refusing to install {}@{}",
+                self.name, self.version
+            ))
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct RawPackageLockfile {
     version: u16,
+    // Absent once the last entry has been removed by hand
+    #[serde(default)]
     packages: Vec<LockedPackage>,
 }
 
@@ -361,6 +385,8 @@ impl FromIterator<LockedPackage> for PackageLockfile {
 #[derive(Serialize, Deserialize)]
 struct RawWorkspaceLockfile {
     version: u16,
+    // Absent once the last entry has been removed by hand
+    #[serde(default)]
     packages: Vec<LockedPackage>,
 }
 

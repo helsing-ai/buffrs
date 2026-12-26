@@ -577,7 +577,24 @@ impl<'a> GraphBuilder<'a> {
                     }),
                 };
 
-                artifactory.download(dependency, &chosen).await?
+                let package = artifactory.download(dependency, &chosen).await?;
+
+                // Verify the package against the lockfile. The installer reports a
+                // mismatch between the registries of the lockfile and the manifest.
+                if let Some(locked) = self
+                    .lockfile
+                    .iter()
+                    .flat_map(|lockfile| lockfile.packages())
+                    .find(|locked| {
+                        locked.name == *name
+                            && locked.version == chosen
+                            && locked.registry == *registry
+                    })
+                {
+                    locked.validate_download(&package)?;
+                }
+
+                package
             }
             (None, NetworkMode::Offline) => {
                 bail!(DependencyError::Offline {

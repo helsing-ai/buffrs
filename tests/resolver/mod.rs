@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use buffrs::{
     credentials::Credentials,
     io::File,
+    lock::{LockedPackage, Lockfile, PackageLockfile},
     manifest::{Dependency, LocalDependencyManifest, PackageManifest, PackagesManifest},
     operations::install::NetworkMode,
-    package::{PackageName, PackageType},
+    package::{Package, PackageName, PackageType},
+    registry::RegistryUri,
     resolver::{DependencyGraph, DependencyNode, DependencySource},
 };
 use semver::{Version, VersionReq};
@@ -1208,4 +1210,48 @@ async fn test_offline_unlocked_range_does_not_contact_registry() {
         chain.contains("cannot fetch remote-lib in offline mode (required: [^1.0.0])"),
         "expected an offline error, got:\n{chain}"
     );
+}
+
+/// The installer checks its own download too, so an install alone does not show that the resolver
+/// rejects an artifact that was replaced after it was locked.
+#[test]
+fn test_download_not_matching_lockfile_is_rejected() {
+    crate::with_test_registry(|url| {
+        let manifest = create_test_manifest("remote-lib", PackageType::Lib, vec![]);
+        let package = Package::create(manifest, Default::default(), false).expect("create package");
+        let registry: RegistryUri = url.parse().expect("valid registry");
+
+        crate::put_artifact(
+            &format!("{url}/test-repo/remote-lib/remote-lib-0.1.0.tgz"),
+            package.tgz.to_vec(),
+        );
+
+        let build = |locked: LockedPackage| {
+            let dependency = Dependency::new(
+                registry.clone(),
+                "test-repo".to_owned(),
+                "remote-lib".parse().expect("valid package name"),
+                VersionReq::parse("=0.1.0").expect("valid version"),
+            );
+            let manifest = create_test_manifest("root", PackageType::Lib, vec![dependency]);
+            let temp_dir = TempDir::new().expect("create temp dir");
+
+            crate::block_on(DependencyGraph::build(
+                &manifest,
+                temp_dir.path(),
+                &Credentials::default(),
+                Some(Lockfile::Package(PackageLockfile::from_iter([locked]))),
+                NetworkMode::Online,
+            ))
+        };
+
+        let matching = LockedPackage::lock(&package, registry.clone(), "test-repo".to_owned(), 1);
+        let mut replaced = matching.clone();
+        replaced.digest = format!("sha256:{}", "0".repeat(64)).parse().unwrap();
+
+        build(matching).expect("matching artifact is accepted");
+
+        let error = error_chain_to_string(&build(replaced).expect_err("expected an error"));
+        assert!(error.contains("digest mismatch"), "got: {error}");
+    });
 }

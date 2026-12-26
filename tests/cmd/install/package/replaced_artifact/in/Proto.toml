@@ -1,0 +1,8 @@
+edition = "0.13"
+
+[package]
+type = "lib"
+name = "replaced-artifact-test"
+version = "1.0.0"
+
+[dependencies]

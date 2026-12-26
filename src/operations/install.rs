@@ -307,12 +307,15 @@ mod utils {
 
     /// Downloads a package from the registry and caches it.
     ///
+    /// If the package is `locked`, a download that does not match it is rejected and not cached.
+    ///
     /// Returns an error if `ctx.network_mode` is [`NetworkMode::Offline`].
     pub async fn download(
         package_name: &PackageName,
         registry: &RegistryUri,
         repository: &str,
         version: &Version,
+        locked: Option<&LockedPackage>,
         ctx: &InstallationContext,
     ) -> miette::Result<Package> {
         if ctx.network_mode == NetworkMode::Offline {
@@ -337,7 +340,12 @@ mod utils {
 
         let downloaded_package = artifactory.download(dependency, version).await?;
 
-        // 2. Cache the downloaded package for future installs
+        // 2. Verify the package against the lockfile
+        if let Some(locked) = locked {
+            locked.validate_download(&downloaded_package)?;
+        }
+
+        // 3. Cache the downloaded package for future installs
         let cache_key = CacheEntry::from(&downloaded_package);
 
         ctx.cache
@@ -358,7 +366,7 @@ mod utils {
         let Some(locked) =
             utils::find_matching_workspace_locked(&ctx.lock, name, &exact_req(version))
         else {
-            return utils::download(name, registry, repository, version, ctx).await;
+            return utils::download(name, registry, repository, version, None, ctx).await;
         };
 
         ensure!(
@@ -382,13 +390,24 @@ mod utils {
             return Ok(cached);
         }
 
-        utils::download(name, registry, repository, &locked.version, ctx).await
+        utils::download(
+            name,
+            registry,
+            repository,
+            &locked.version,
+            Some(locked),
+            ctx,
+        )
+        .await
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::lock::{Digest, DigestAlgorithm, LockedPackage};
+        use crate::manifest::PackageManifest;
+        use crate::package::PackageType;
+        use reqwest::header::CONTENT_TYPE;
         use semver::Version;
         use std::collections::HashMap;
         use std::str::FromStr;
@@ -451,6 +470,67 @@ mod utils {
             );
         }
 
+        /// The resolver rejects replaced artifacts first, so the installer's own check is only
+        /// reachable by calling it directly.
+        #[tokio::test]
+        async fn test_download_not_matching_lockfile_is_not_cached() {
+            let package = Package::create(
+                PackagesManifest::builder()
+                    .package(PackageManifest {
+                        kind: PackageType::Lib,
+                        name: PackageName::unchecked("test-pkg"),
+                        version: Version::new(1, 0, 0),
+                        description: None,
+                    })
+                    .dependencies(Default::default())
+                    .build(),
+                Default::default(),
+                false,
+            )
+            .unwrap();
+
+            // Serve the package from a local registry
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let registry = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().fallback(move || async move {
+                ([(CONTENT_TYPE, "application/x-gzip")], package.tgz)
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await });
+
+            let tmp = TempDir::new().unwrap();
+            let cache = Cache::new(tmp.path().join("cache")).await.unwrap();
+            let ctx = InstallationContext {
+                cwd: tmp.path().to_path_buf(),
+                credentials: Credentials {
+                    registry_tokens: HashMap::new(),
+                },
+                cache: cache.clone(),
+                store: PackageStore::open(tmp.path()).await.unwrap(),
+                // Locks a digest that the served package does not have
+                lock: Lockfile::Package(create_lockfile_with_package(
+                    "test-pkg", "1.0.0", &registry, "repo",
+                )),
+                preserve_mtime: false,
+                network_mode: NetworkMode::Online,
+            };
+
+            let result = install(
+                &RegistryUri::from_str(&registry).unwrap(),
+                "repo",
+                &PackageName::unchecked("test-pkg"),
+                &Version::new(1, 0, 0),
+                &ctx,
+            )
+            .await;
+
+            let err_msg = format!("{:?}", result.expect_err("expected a digest mismatch"));
+            assert!(
+                err_msg.contains("digest mismatch"),
+                "expected 'digest mismatch' in error, got: {err_msg}"
+            );
+            assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+        }
+
         #[tokio::test]
         async fn test_online_mode_allows_download() {
             let tmp = TempDir::new().unwrap();
@@ -473,7 +553,7 @@ mod utils {
             let version = Version::new(1, 0, 0);
 
             // Attempt download in online mode (will fail due to no actual registry, but should not fail with offline error)
-            let result = download(&pkg_name, &registry, "repo", &version, &ctx).await;
+            let result = download(&pkg_name, &registry, "repo", &version, None, &ctx).await;
 
             // Should fail with connection/registry error, not offline error
             assert!(result.is_err(), "expected error due to no actual registry");
@@ -507,7 +587,7 @@ mod utils {
             let version = Version::new(1, 0, 0);
 
             // Attempt download in offline mode
-            let result = download(&pkg_name, &registry, "repo", &version, &ctx).await;
+            let result = download(&pkg_name, &registry, "repo", &version, None, &ctx).await;
 
             // Should fail with offline error
             assert!(result.is_err(), "expected error in offline mode");
