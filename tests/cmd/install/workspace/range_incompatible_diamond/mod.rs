@@ -162,8 +162,8 @@ fn fixture() {
         std::fs::remove_dir_all(cwd.join("lib-b")).unwrap();
 
         // pkg1 depends on BOTH lib-a and lib-b — the diamond conflict is within
-        // a single package's dependency graph, where validate_version_compatibility
-        // must reject leaf-lib@^2.0.0 after resolving leaf-lib to 1.0.0 via lib-a.
+        // a single package's dependency graph, where the resolver merges ^1.0.0 and
+        // ^2.0.0 and must report that no version of leaf-lib satisfies both.
         crate::cli!()
             .args(["add", "--registry", url, "test-repo/lib-a@^1.0.0"])
             .env("BUFFRS_HOME", &buffrs_home)

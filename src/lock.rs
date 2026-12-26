@@ -259,11 +259,6 @@ impl PackageLockfile {
         self.packages.values()
     }
 
-    /// Finds the locked package for `name` if its version satisfies `req`
-    pub fn find_satisfying(&self, name: &PackageName, req: &VersionReq) -> Option<&LockedPackage> {
-        self.packages.get(name).filter(|p| req.matches(&p.version))
-    }
-
     /// Finds the locked package for `name` if its version satisfies every requirement
     pub fn find_satisfying_all(
         &self,
@@ -392,14 +387,6 @@ impl WorkspaceLockfile {
     /// Locates a package by name and version
     pub fn get(&self, name: &PackageName, version: &Version) -> Option<&LockedPackage> {
         self.packages.get(&(name.clone(), version.clone()))
-    }
-
-    /// Finds the highest locked version of `name` that satisfies `req`
-    pub fn find_satisfying(&self, name: &PackageName, req: &VersionReq) -> Option<&LockedPackage> {
-        self.packages
-            .values()
-            .filter(|p| p.name == *name && req.matches(&p.version))
-            .max_by_key(|p| &p.version)
     }
 
     /// Finds the highest locked version of `name` that satisfies every requirement
@@ -615,23 +602,6 @@ impl Lockfile {
             Self::Package(_) => Err(miette::miette!(
                 "A workspace lockfile was expected but a package lockfile was found"
             )),
-        }
-    }
-
-    /// Finds the highest locked version of `name` that satisfies `req`, returning its concrete
-    /// version and file requirement
-    pub fn find_satisfying(
-        &self,
-        name: &PackageName,
-        req: &VersionReq,
-    ) -> Option<(Version, FileRequirement)> {
-        match self {
-            Self::Package(lock) => lock
-                .find_satisfying(name, req)
-                .map(|p| (p.version.clone(), FileRequirement::from(p))),
-            Self::Workspace(lock) => lock
-                .find_satisfying(name, req)
-                .map(|p| (p.version.clone(), FileRequirement::from(p))),
         }
     }
 
