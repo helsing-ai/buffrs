@@ -3,6 +3,7 @@ mod lockfile;
 mod lockfile_diamond_dependencies;
 mod lockfile_multiple_versions;
 mod lockfile_transitive;
+mod prerelease_versions;
 mod range_caret_resolution;
 mod range_cascade_resolution;
 mod range_compatible_diamond;

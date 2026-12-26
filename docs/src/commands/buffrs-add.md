@@ -22,7 +22,8 @@ according to the following format:
 ```
 
 Note: the version can be omitted (or set to `@latest`), in which case 
-it will default to the latest version of this artifact in the registry.
+it will default to the latest stable version of this artifact in the registry,
+or the latest pre-release if no stable version exists.
 
 The repository name should adhere to lower-kebab case (e.g. `my-buffrs-repo`).
 The package name has its own set of constraints as detailed in [Package Name
