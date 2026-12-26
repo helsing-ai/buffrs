@@ -824,6 +824,7 @@ fn build_test_graph(nodes: Vec<(PackageName, Vec<PackageName>)>) -> DependencyGr
                 },
                 dependencies,
                 version: VersionReq::STAR,
+                resolved_version: None,
             },
         );
     }
@@ -1102,6 +1103,7 @@ fn test_topo_sort_detects_cycle() {
             },
             dependencies: vec!["b".parse().expect("valid package name")],
             version: VersionReq::STAR,
+            resolved_version: None,
         },
     );
 
@@ -1115,6 +1117,7 @@ fn test_topo_sort_detects_cycle() {
             },
             dependencies: vec!["a".parse().expect("valid package name")],
             version: VersionReq::STAR,
+            resolved_version: None,
         },
     );
 
@@ -1145,4 +1148,64 @@ fn test_topo_sort_empty_graph() {
 
     let sorted = graph.topological_sort().expect("sort should succeed");
     assert_eq!(sorted.len(), 0);
+}
+
+/// Offline mode must fail before contacting the registry, including for the
+/// version lookup that a range needs when no lockfile entry satisfies it.
+#[tokio::test]
+async fn test_offline_unlocked_range_does_not_contact_registry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener address");
+
+    // Count connections and drop them, so that a request fails instead of hanging.
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let manifest = create_test_manifest(
+        "test-package",
+        PackageType::Lib,
+        vec![Dependency::new(
+            format!("http://{addr}/artifactory")
+                .parse()
+                .expect("valid registry"),
+            "test-repo".into(),
+            "remote-lib".parse().expect("valid package name"),
+            "^1.0.0".parse().expect("valid requirement"),
+        )],
+    );
+    let temp_dir = TempDir::new().expect("create temp dir");
+
+    let error = DependencyGraph::build(
+        &manifest,
+        temp_dir.path(),
+        &Credentials::default(),
+        None,
+        NetworkMode::Offline,
+    )
+    .await
+    .expect_err("an unlocked dependency cannot be resolved offline");
+
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "offline mode must not contact the registry"
+    );
+
+    let chain = error_chain_to_string(&error);
+    assert!(
+        chain.contains("cannot fetch remote-lib in offline mode (required: [^1.0.0])"),
+        "expected an offline error, got:\n{chain}"
+    );
 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use miette::{Context as _, IntoDiagnostic, bail, ensure};
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 
 use crate::io::File;
 use crate::lock::{DigestAlgorithm, LockedDependency};
@@ -20,7 +20,7 @@ use crate::{
     },
     package::{Package, PackageName, PackageStore},
     registry::{Artifactory, RegistryUri},
-    resolver::{DependencyError, DependencyGraph, DependencySource},
+    resolver::{DependencyError, DependencyGraph, DependencySource, exact_req},
 };
 
 /// Trait for types that can install their dependencies
@@ -160,7 +160,9 @@ impl Install for PackagesManifest {
                     repository,
                 } => {
                     let name = &dependency.node.name;
-                    let version = &dependency.node.version;
+                    let version = dependency.node.resolved_version.as_ref().ok_or_else(|| {
+                        miette::miette!("no version was resolved for remote package {name}")
+                    })?;
 
                     let installed =
                         utils::install(&registry, &repository, name, version, ctx).await?;
@@ -250,18 +252,20 @@ impl Install for WorkspaceManifest {
         let mut locked = vec![];
 
         for package in packages {
-            let manifest = Manifest::require_package_manifest(&package).await?;
+            let member_path = ctx.cwd.join(&package);
 
-            if PackageLockfile::exists_at(&package).await? {
+            let manifest = Manifest::require_package_manifest(&member_path).await?;
+
+            if PackageLockfile::exists_at(&member_path).await? {
                 tracing::warn!(
                     "[warn] package lockfile found at {}. Consider removing it - workspace installs use workspace-level lockfile",
-                    PackageLockfile::resolve(&package)?.display()
+                    PackageLockfile::resolve(&member_path)?.display()
                 );
             }
 
-            tracing::info!("running install for package: {}", package.display());
+            tracing::info!("running install for package: {}", member_path.display());
 
-            let member_ctx = ctx.child(ctx.cwd.join(&package)).await?;
+            let member_ctx = ctx.child(member_path).await?;
             let new = manifest.install(&member_ctx).await?;
 
             locked.extend_from_slice(&new);
@@ -301,21 +305,6 @@ mod utils {
             .max_by_key(|pkg| &pkg.version) // Highest matching version (tiebreaker)
     }
 
-    /// Downloads the exact version specified
-    pub async fn download_exact(
-        package_name: &PackageName,
-        registry: &RegistryUri,
-        repository: &str,
-        version: &semver::Version,
-        ctx: &InstallationContext,
-    ) -> miette::Result<Package> {
-        let version_req = VersionReq::parse(&format!("={}", version))
-            .into_diagnostic()
-            .wrap_err("failed to create exact version requirement")?;
-
-        download(package_name, registry, repository, &version_req, ctx).await
-    }
-
     /// Downloads a package from the registry and caches it.
     ///
     /// Returns an error if `ctx.network_mode` is [`NetworkMode::Offline`].
@@ -323,13 +312,13 @@ mod utils {
         package_name: &PackageName,
         registry: &RegistryUri,
         repository: &str,
-        version: &VersionReq,
+        version: &Version,
         ctx: &InstallationContext,
     ) -> miette::Result<Package> {
         if ctx.network_mode == NetworkMode::Offline {
             bail!(DependencyError::Offline {
                 name: package_name.clone(),
-                version: version.clone(),
+                requirements: vec![exact_req(version)],
             });
         }
 
@@ -342,11 +331,11 @@ mod utils {
             manifest: DependencyManifest::Remote(RemoteDependencyManifest {
                 registry: registry.clone(),
                 repository: repository.to_string(),
-                version: version.clone(),
+                version: exact_req(version),
             }),
         };
 
-        let downloaded_package = artifactory.download(dependency).await?;
+        let downloaded_package = artifactory.download(dependency, version).await?;
 
         // 2. Cache the downloaded package for future installs
         let cache_key = CacheEntry::from(&downloaded_package);
@@ -363,10 +352,12 @@ mod utils {
         registry: &RegistryUri,
         repository: &str,
         name: &PackageName,
-        version: &VersionReq,
+        version: &Version,
         ctx: &InstallationContext,
     ) -> miette::Result<Package> {
-        let Some(locked) = utils::find_matching_workspace_locked(&ctx.lock, name, version) else {
+        let Some(locked) =
+            utils::find_matching_workspace_locked(&ctx.lock, name, &exact_req(version))
+        else {
             return utils::download(name, registry, repository, version, ctx).await;
         };
 
@@ -391,7 +382,7 @@ mod utils {
             return Ok(cached);
         }
 
-        utils::download_exact(name, registry, repository, &locked.version, ctx).await
+        utils::download(name, registry, repository, &locked.version, ctx).await
     }
 
     #[cfg(test)]
@@ -446,7 +437,7 @@ mod utils {
 
             let pkg_name = PackageName::unchecked("test-pkg");
             let registry_b = RegistryUri::from_str("https://registry-b.com").unwrap();
-            let version = VersionReq::parse("=1.0.0").unwrap();
+            let version = Version::new(1, 0, 0);
 
             let result = install(&registry_b, "repo", &pkg_name, &version, &ctx).await;
 
@@ -479,7 +470,7 @@ mod utils {
 
             let pkg_name = PackageName::unchecked("test-pkg");
             let registry = RegistryUri::from_str("https://registry.example.com").unwrap();
-            let version = VersionReq::parse("=1.0.0").unwrap();
+            let version = Version::new(1, 0, 0);
 
             // Attempt download in online mode (will fail due to no actual registry, but should not fail with offline error)
             let result = download(&pkg_name, &registry, "repo", &version, &ctx).await;
@@ -513,7 +504,7 @@ mod utils {
 
             let pkg_name = PackageName::unchecked("test-pkg");
             let registry = RegistryUri::from_str("https://registry.example.com").unwrap();
-            let version = VersionReq::parse("=1.0.0").unwrap();
+            let version = Version::new(1, 0, 0);
 
             // Attempt download in offline mode
             let result = download(&pkg_name, &registry, "repo", &version, &ctx).await;
@@ -674,5 +665,75 @@ mod tests {
             .expect("v2.0.0 should exist");
         assert_eq!(v2.version, Version::new(2, 0, 0));
         assert_eq!(v2.dependants, 1);
+    }
+
+    #[tokio::test]
+    async fn test_workspace_install_uses_ctx_cwd_not_process_cwd() {
+        use std::collections::HashMap;
+        use std::fs;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        fs::write(
+            root.join("Proto.toml"),
+            "edition = \"0.13\"\n\n[workspace]\nmembers = [\"pkg-a\", \"pkg-b\"]\n",
+        )
+        .unwrap();
+
+        for name in ["pkg-a", "pkg-b"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(
+                root.join(name).join("Proto.toml"),
+                format!(
+                    "edition = \"0.13\"\n\n[package]\nname = \"{name}\"\ntype = \"lib\"\nversion = \"0.1.0\"\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        // The process CWD (crate root during cargo test) must differ from the
+        // temp dir — this is what makes the test meaningful. With the old buggy
+        // code, relative member paths would be resolved against the process CWD
+        // instead of ctx.cwd, causing a file-not-found failure.
+        assert_ne!(
+            std::env::current_dir().unwrap(),
+            root,
+            "process CWD must differ from ctx.cwd for this test to be meaningful"
+        );
+
+        let manifest = Manifest::load_from(root)
+            .await
+            .expect("should parse workspace manifest");
+        let workspace_manifest = match manifest {
+            Manifest::Workspace(ws) => ws,
+            _ => panic!("expected workspace manifest"),
+        };
+
+        let ctx = InstallationContext {
+            cwd: root.to_path_buf(),
+            credentials: Credentials {
+                registry_tokens: HashMap::new(),
+            },
+            cache: Cache::open().await.unwrap(),
+            store: PackageStore::open(root).await.unwrap(),
+            lock: Lockfile::Workspace(WorkspaceLockfile::default()),
+            preserve_mtime: false,
+            network_mode: NetworkMode::Offline,
+        };
+
+        let result = workspace_manifest.install(&ctx).await;
+        assert!(
+            result.is_ok(),
+            "workspace install failed — member paths were likely resolved against \
+             process CWD instead of ctx.cwd: {:?}",
+            result.unwrap_err()
+        );
+        assert_eq!(
+            result.unwrap(),
+            vec![],
+            "no-dep workspace should produce no locked packages"
+        );
     }
 }
