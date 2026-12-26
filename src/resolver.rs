@@ -579,6 +579,8 @@ impl<'a> GraphBuilder<'a> {
 
                 let package = artifactory.download(dependency, &chosen).await?;
 
+                package.validate_request(name, &chosen)?;
+
                 // Verify the package against the lockfile. The installer reports a
                 // mismatch between the registries of the lockfile and the manifest.
                 if let Some(locked) = self

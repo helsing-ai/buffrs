@@ -1255,3 +1255,60 @@ fn test_download_not_matching_lockfile_is_rejected() {
         assert!(error.contains("digest mismatch"), "got: {error}");
     });
 }
+
+/// Without a locked package there is no digest to compare, but the registry must still answer with
+/// the package that was requested.
+#[test]
+fn test_unlocked_download_of_another_package_is_rejected() {
+    crate::with_test_registry(|url| {
+        // Resolves remote-lib@=0.1.0 while the registry serves `artifact` in its place
+        let resolve = |artifact: Vec<u8>| {
+            crate::put_artifact(
+                &format!("{url}/test-repo/remote-lib/remote-lib-0.1.0.tgz"),
+                artifact,
+            );
+
+            let dependency = Dependency::new(
+                url.parse().expect("valid registry"),
+                "test-repo".to_owned(),
+                "remote-lib".parse().expect("valid package name"),
+                VersionReq::parse("=0.1.0").expect("valid version"),
+            );
+            let manifest = create_test_manifest("root", PackageType::Lib, vec![dependency]);
+            let temp_dir = TempDir::new().expect("create temp dir");
+
+            crate::block_on(DependencyGraph::build(
+                &manifest,
+                temp_dir.path(),
+                &Credentials::default(),
+                None,
+                NetworkMode::Online,
+            ))
+        };
+
+        let package = |name: &str, version: Version| {
+            let mut manifest = create_test_manifest(name, PackageType::Lib, vec![]);
+            manifest.package.as_mut().unwrap().version = version;
+            let package = Package::create(manifest, Default::default(), false);
+            package.expect("create package").tgz.to_vec()
+        };
+
+        resolve(package("remote-lib", Version::new(0, 1, 0))).expect("requested package");
+
+        for (artifact, served) in [
+            (
+                package("other-lib", Version::new(0, 1, 0)),
+                "other-lib@0.1.0",
+            ),
+            (
+                package("remote-lib", Version::new(0, 2, 0)),
+                "remote-lib@0.2.0",
+            ),
+        ] {
+            let error = resolve(artifact).expect_err("expected an error");
+            let error = error_chain_to_string(&error);
+            let expected = format!("requested remote-lib@0.1.0 but the registry served {served}");
+            assert!(error.contains(&expected), "got: {error}");
+        }
+    });
+}

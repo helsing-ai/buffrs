@@ -340,7 +340,9 @@ mod utils {
 
         let downloaded_package = artifactory.download(dependency, version).await?;
 
-        // 2. Verify the package against the lockfile
+        // 2. Verify the package against the request and the lockfile
+        downloaded_package.validate_request(package_name, version)?;
+
         if let Some(locked) = locked {
             locked.validate_download(&downloaded_package)?;
         }
@@ -470,16 +472,14 @@ mod utils {
             );
         }
 
-        /// The resolver rejects replaced artifacts first, so the installer's own check is only
-        /// reachable by calling it directly.
-        #[tokio::test]
-        async fn test_download_not_matching_lockfile_is_not_cached() {
+        /// Starts a local registry that answers every request with the given package
+        async fn serve_package(name: &str, version: Version) -> String {
             let package = Package::create(
                 PackagesManifest::builder()
                     .package(PackageManifest {
                         kind: PackageType::Lib,
-                        name: PackageName::unchecked("test-pkg"),
-                        version: Version::new(1, 0, 0),
+                        name: PackageName::unchecked(name),
+                        version,
                         description: None,
                     })
                     .dependencies(Default::default())
@@ -489,13 +489,21 @@ mod utils {
             )
             .unwrap();
 
-            // Serve the package from a local registry
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let registry = format!("http://{}", listener.local_addr().unwrap());
             let app = axum::Router::new().fallback(move || async move {
                 ([(CONTENT_TYPE, "application/x-gzip")], package.tgz)
             });
             tokio::spawn(async move { axum::serve(listener, app).await });
+
+            registry
+        }
+
+        /// The resolver rejects replaced artifacts first, so the installer's own check is only
+        /// reachable by calling it directly.
+        #[tokio::test]
+        async fn test_download_not_matching_lockfile_is_not_cached() {
+            let registry = serve_package("test-pkg", Version::new(1, 0, 0)).await;
 
             let tmp = TempDir::new().unwrap();
             let cache = Cache::new(tmp.path().join("cache")).await.unwrap();
@@ -529,6 +537,48 @@ mod utils {
                 "expected 'digest mismatch' in error, got: {err_msg}"
             );
             assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+        }
+
+        /// Without a locked package there is no digest to compare, but a registry must still answer
+        /// with the package that was requested.
+        #[tokio::test]
+        async fn test_unlocked_download_of_another_package_is_not_cached() {
+            for (name, version) in [
+                ("other-pkg", Version::new(1, 0, 0)),
+                ("test-pkg", Version::new(2, 0, 0)),
+            ] {
+                let registry = serve_package(name, version.clone()).await;
+
+                let tmp = TempDir::new().unwrap();
+                let cache = Cache::new(tmp.path().join("cache")).await.unwrap();
+                let ctx = InstallationContext {
+                    cwd: tmp.path().to_path_buf(),
+                    credentials: Credentials {
+                        registry_tokens: HashMap::new(),
+                    },
+                    cache: cache.clone(),
+                    store: PackageStore::open(tmp.path()).await.unwrap(),
+                    lock: Lockfile::Package(PackageLockfile::default()),
+                    preserve_mtime: false,
+                    network_mode: NetworkMode::Online,
+                };
+
+                let result = install(
+                    &RegistryUri::from_str(&registry).unwrap(),
+                    "repo",
+                    &PackageName::unchecked("test-pkg"),
+                    &Version::new(1, 0, 0),
+                    &ctx,
+                )
+                .await;
+
+                let err_msg = result.expect_err("expected an error").to_string();
+                assert_eq!(
+                    err_msg,
+                    format!("requested test-pkg@1.0.0 but the registry served {name}@{version}")
+                );
+                assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+            }
         }
 
         #[tokio::test]
