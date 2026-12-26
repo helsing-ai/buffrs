@@ -9,7 +9,7 @@ use std::{
 };
 
 use miette::{Context as _, Diagnostic, bail};
-use semver::{Version, VersionReq};
+use semver::{Op, Version, VersionReq};
 use thiserror::Error;
 
 use crate::{
@@ -55,8 +55,8 @@ pub struct DependencyNode {
     pub dependencies: Vec<PackageName>,
     /// Exact version requirement (`=<resolved>`) for remote deps, `*` for locals
     ///
-    /// Consumed by the installer to fetch the package, so it pins the version the
-    /// resolver chose rather than the requirement that produced it.
+    /// Pins the version the resolver chose rather than the requirement that
+    /// produced it.
     pub version: VersionReq,
     /// The concrete version that was resolved and downloaded (None for local deps)
     pub resolved_version: Option<Version>,
@@ -476,8 +476,7 @@ impl<'a> GraphBuilder<'a> {
                 .await;
         }
 
-        // 2. Registry. Listing the available versions already needs the network, so
-        //    offline mode has to stop here rather than at the download.
+        // Everything below needs the network, whether to list versions or to download.
         if self.network_mode == NetworkMode::Offline {
             bail!(DependencyError::Offline {
                 name: name.clone(),
@@ -485,6 +484,24 @@ impl<'a> GraphBuilder<'a> {
             });
         }
 
+        // 2. Exact pin: only one version can qualify, so there is nothing to look up.
+        if let Some(pinned) = reqs.iter().find_map(exact_version) {
+            if !reqs.iter().all(|req| req.matches(&pinned)) {
+                bail!(DependencyError::NoCompatibleVersion {
+                    package: name.clone(),
+                    requirements: reqs,
+                    available_versions: None,
+                });
+            }
+
+            tracing::debug!("{} is pinned to {}", name, pinned);
+
+            return self
+                .fetch_and_walk(name, registry, repository, pinned, None)
+                .await;
+        }
+
+        // 3. Registry: pick the highest published version satisfying every requirement.
         let artifactory = self.registry_client(registry)?;
         let (chosen, available) = artifactory
             .resolve_version_for_all(repository.to_string(), name.clone(), &reqs)
@@ -494,7 +511,7 @@ impl<'a> GraphBuilder<'a> {
         let chosen = chosen.ok_or_else(|| DependencyError::NoCompatibleVersion {
             package: name.clone(),
             requirements: reqs,
-            available_versions: available,
+            available_versions: Some(available),
         })?;
 
         tracing::debug!("resolved {} -> {}", name, chosen);
@@ -563,9 +580,8 @@ impl<'a> GraphBuilder<'a> {
 
         self.ensure_lib_not_depends_on_api(name, package_type)?;
 
-        // `version` is consumed by the installer to fetch the package, so it must
-        // pin the version the resolver actually chose — not one of the requirements
-        // that produced it, which would let the installer re-resolve upward.
+        // `version` must pin the version the resolver actually chose, not one of the
+        // requirements that produced it.
         self.nodes.insert(
             name.clone(),
             DependencyNode {
@@ -679,8 +695,22 @@ impl<'a> GraphBuilder<'a> {
 }
 
 /// Builds an exact (`=x.y.z`) requirement from a resolved version.
-fn exact_req(version: &Version) -> VersionReq {
+pub(crate) fn exact_req(version: &Version) -> VersionReq {
     VersionReq::parse(&format!("={}", version)).expect("resolved version is a valid exact req")
+}
+
+/// Returns the only version that can satisfy `req`, if it contains a full
+/// `=x.y.z` pin. Partial pins such as `=1.2` are ranges and yield `None`.
+fn exact_version(req: &VersionReq) -> Option<Version> {
+    req.comparators
+        .iter()
+        .find_map(|c| match (c.op, c.minor, c.patch) {
+            (Op::Exact, Some(minor), Some(patch)) => Some(Version {
+                pre: c.pre.clone(),
+                ..Version::new(c.major, minor, patch)
+            }),
+            _ => None,
+        })
 }
 
 fn fmt_reqs(reqs: &[semver::VersionReq]) -> String {
@@ -690,8 +720,12 @@ fn fmt_reqs(reqs: &[semver::VersionReq]) -> String {
         .join(", ")
 }
 
-fn fmt_versions(versions: &[semver::Version]) -> String {
-    if versions.is_empty() {
+fn fmt_available(versions: &Option<Vec<semver::Version>>) -> String {
+    let Some(versions) = versions else {
+        return String::new();
+    };
+
+    let versions = if versions.is_empty() {
         "(none published)".to_string()
     } else {
         versions
@@ -699,7 +733,9 @@ fn fmt_versions(versions: &[semver::Version]) -> String {
             .map(|v| v.to_string())
             .collect::<Vec<_>>()
             .join(", ")
-    }
+    };
+
+    format!("; available versions: [{versions}]")
 }
 
 /// Errors that can occur during dependency resolution
@@ -740,17 +776,18 @@ pub enum DependencyError {
 
     /// No single version satisfies the union of all requirements.
     #[error(
-        "no version of {package} satisfies all requirements: [{}]; available versions: [{}]",
+        "no version of {package} satisfies all requirements: [{}]{}",
         fmt_reqs(.requirements),
-        fmt_versions(.available_versions)
+        fmt_available(.available_versions)
     )]
     NoCompatibleVersion {
         /// The package with conflicting requirements
         package: PackageName,
         /// The set of requirements that could not be jointly satisfied
         requirements: Vec<semver::VersionReq>,
-        /// All versions that were published for this package
-        available_versions: Vec<semver::Version>,
+        /// All versions published for this package, or `None` if they were not
+        /// looked up because the requirements conflict on an exact pin
+        available_versions: Option<Vec<semver::Version>>,
     },
 }
 
@@ -764,7 +801,7 @@ mod error_tests {
         let err = DependencyError::NoCompatibleVersion {
             package: "leaf-lib".parse().unwrap(),
             requirements: vec!["^1.1.0".parse().unwrap(), "<=1.2.0".parse().unwrap()],
-            available_versions: vec![Version::new(1, 0, 0), Version::new(1, 5, 0)],
+            available_versions: Some(vec![Version::new(1, 0, 0), Version::new(1, 5, 0)]),
         };
         let msg = err.to_string();
         assert!(msg.contains("leaf-lib"), "msg: {msg}");
@@ -772,6 +809,24 @@ mod error_tests {
         assert!(msg.contains("1.5.0"), "msg: {msg}");
         assert!(msg.contains("^1.1.0"), "msg: {msg}");
         assert!(msg.contains("<=1.2.0"), "msg: {msg}");
+    }
+
+    #[test]
+    fn exact_version_only_accepts_full_pins() {
+        for (req, expected) in [
+            ("=1.2.3", Some("1.2.3")),
+            ("=1.2.3-rc.1", Some("1.2.3-rc.1")),
+            (">=1.0.0, =1.2.3", Some("1.2.3")),
+            ("=1.2", None),
+            ("^1.2.3", None),
+            ("*", None),
+        ] {
+            assert_eq!(
+                exact_version(&req.parse().unwrap()),
+                expected.map(|v| v.parse().unwrap()),
+                "{req}"
+            );
+        }
     }
 }
 

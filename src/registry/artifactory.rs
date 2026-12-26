@@ -165,27 +165,7 @@ impl Artifactory {
         Ok(versions)
     }
 
-    /// Resolves the highest available version of a package satisfying a requirement
-    pub async fn resolve_version(
-        &self,
-        repository: String,
-        name: PackageName,
-        req: &VersionReq,
-    ) -> miette::Result<Version> {
-        let versions = self.list_versions(repository, name.clone()).await?;
-        versions
-            .into_iter()
-            .find(|v| req.matches(v))
-            .ok_or_else(|| {
-                miette!(
-                    "no version of {} satisfies requirement {} in this registry",
-                    name,
-                    req
-                )
-            })
-    }
-
-    /// Like [`Artifactory::resolve_version`], but requires *all* of `reqs` to match.
+    /// Resolves the highest available version of a package satisfying all of `reqs`
     ///
     /// Returns the chosen version alongside the full descending version list, so the
     /// caller can attach `available_versions` to a `NoCompatibleVersion` diagnostic.
@@ -275,10 +255,23 @@ impl Artifactory {
 
         tracing::debug!("sending GET request to download package");
         let download_start = std::time::Instant::now();
-        let response = self.new_request(Method::GET, artifact_url).send().await?;
+        let response = self
+            .new_request(Method::GET, artifact_url)
+            .0
+            .send()
+            .await
+            .into_diagnostic()?;
         tracing::debug!("received response from artifactory");
 
-        let response: reqwest::Response = response.0;
+        ensure!(
+            response.status() != reqwest::StatusCode::NOT_FOUND,
+            "version {} of {} was not found in repository {}",
+            version,
+            dependency.package,
+            manifest.repository
+        );
+
+        let response = ValidatedResponse::try_from(response)?.0;
 
         let headers = response.headers();
         let content_type = headers

@@ -15,11 +15,16 @@ order:
    fast and reproducible. A pin that does not satisfy them all is simply not a
    usable answer, and resolution falls through to the registry.
 
-2. **Registry resolution** — if no locked version qualifies, the resolver
+2. **Exact requirement** — if any requirement is a full exact pin (`=1.2.3`),
+   that is the only version that can qualify. It is used without querying the
+   registry for available versions, as long as it satisfies the other
+   requirements too.
+
+3. **Registry resolution** — otherwise, the resolver
    queries the registry for all available versions of the package, then selects
    the **highest** version that satisfies **all** of the requirements at once.
 
-3. **Download and cache** — the resolved version is downloaded, stored in the
+4. **Download and cache** — the resolved version is downloaded, stored in the
    local cache, and its digest is recorded in the lockfile for future installs.
 
 Transitive dependencies are discovered by reading the `Proto.toml` bundled
@@ -44,6 +49,9 @@ satisfies every requirement:
 no version of leaf-lib satisfies all requirements: [^1.0.0, ^2.0.0];
 available versions: [2.0.0, 1.0.0]
 ```
+
+The available versions are left out if the conflict involves an exact pin, because
+they are not looked up in that case.
 
 To fix a conflict, update the requiring packages so their version requirements
 overlap, or introduce a package that bridges the incompatible requirements.

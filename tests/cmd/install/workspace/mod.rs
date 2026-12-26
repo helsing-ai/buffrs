@@ -12,6 +12,7 @@ mod range_incompatible_diamond;
 mod range_lockfile_reresolution;
 mod range_multi_level_tree;
 mod range_tilde_resolution;
+mod search_unavailable;
 
 /// Publishes a dependency-free lib at `version` and removes its scratch directory.
 pub(super) fn publish_leaf_lib(

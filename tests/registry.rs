@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -22,16 +23,20 @@ struct RegistryState {
     packages: State,
     /// When set, GET requests must include a matching Bearer token
     required_token: Option<String>,
+    /// When false, the artifact search endpoint rejects every request
+    search_enabled: Arc<AtomicBool>,
 }
 
 /// Run a minimal registry for local testing
 async fn test_registry(
     listener: TcpListener,
     required_token: Option<String>,
+    search_enabled: Arc<AtomicBool>,
 ) -> miette::Result<()> {
     let state = RegistryState {
         packages: Arc::new(RwLock::new(HashMap::<String, Bytes>::new())),
         required_token,
+        search_enabled,
     };
     let app = Router::new()
         // Artifactory-compatible artifact search endpoint (must be registered before the wildcard)
@@ -58,7 +63,11 @@ struct SearchQuery {
 async fn search_artifacts(
     extract::State(state): extract::State<RegistryState>,
     extract::Query(query): extract::Query<SearchQuery>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, StatusCode> {
+    if !state.search_enabled.load(Ordering::SeqCst) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let state = state.packages.read().unwrap();
 
     // Stored keys look like: "{prefix}/{repos}/{name}/{name}-{version}.tgz"
@@ -81,13 +90,13 @@ async fn search_artifacts(
         .collect();
 
     let body = serde_json::json!({ "results": results }).to_string();
-    (
+    Ok((
         [(
             header::CONTENT_TYPE,
             "application/vnd.org.jfrog.artifactory.search.ArtifactSearchResult+json",
         )],
         body,
-    )
+    ))
 }
 
 // basic handler that responds with a static string
@@ -149,13 +158,20 @@ async fn wait_for_registry(url: &str, handle: &tokio::task::JoinHandle<miette::R
 }
 
 // do not use (flavor = "current_thread") here because the user-provided function is blocking
+pub fn with_test_registry<F: FnOnce(&str)>(f: F) {
+    with_searchable_test_registry(|url, _| f(url))
+}
+
+/// Like `with_test_registry`, but the callback can turn artifact search off.
 #[tokio::main]
-pub async fn with_test_registry<F: FnOnce(&str)>(f: F) {
+pub async fn with_searchable_test_registry<F: FnOnce(&str, &AtomicBool)>(f: F) {
+    let search_enabled = Arc::new(AtomicBool::new(true));
+
     // spawn test registry in separate Tokio task
     let listen = SocketAddr::new("127.0.0.1".parse().unwrap(), 0);
     let listener = TcpListener::bind(listen).await.unwrap();
     let local_addr = listener.local_addr().unwrap();
-    let handle = tokio::task::spawn(test_registry(listener, None));
+    let handle = tokio::task::spawn(test_registry(listener, None, search_enabled.clone()));
 
     tracing::info!("Listening on {local_addr:?}");
     let url = format!("http://{local_addr}/registry");
@@ -163,7 +179,7 @@ pub async fn with_test_registry<F: FnOnce(&str)>(f: F) {
     wait_for_registry(&url, &handle).await;
 
     // run user code
-    f(&url);
+    f(&url, &search_enabled);
 }
 
 /// Like `with_test_registry`, but GET requests require a Bearer token.
@@ -175,7 +191,11 @@ pub async fn with_authenticated_test_registry<F: FnOnce(&str, &str)>(f: F) {
     let listen = SocketAddr::new("127.0.0.1".parse().unwrap(), 0);
     let listener = TcpListener::bind(listen).await.unwrap();
     let local_addr = listener.local_addr().unwrap();
-    let handle = tokio::task::spawn(test_registry(listener, Some(token.to_owned())));
+    let handle = tokio::task::spawn(test_registry(
+        listener,
+        Some(token.to_owned()),
+        Arc::new(AtomicBool::new(true)),
+    ));
 
     tracing::info!("Listening on {local_addr:?} (authenticated)");
     let url = format!("http://{local_addr}/registry");
