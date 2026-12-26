@@ -476,7 +476,15 @@ impl<'a> GraphBuilder<'a> {
                 .await;
         }
 
-        // 2. Registry.
+        // 2. Registry. Listing the available versions already needs the network, so
+        //    offline mode has to stop here rather than at the download.
+        if self.network_mode == NetworkMode::Offline {
+            bail!(DependencyError::Offline {
+                name: name.clone(),
+                requirements: reqs,
+            });
+        }
+
         let artifactory = self.registry_client(registry)?;
         let (chosen, available) = artifactory
             .resolve_version_for_all(repository.to_string(), name.clone(), &reqs)
