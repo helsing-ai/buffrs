@@ -82,6 +82,9 @@ enum Command {
         /// This is the default for warnings.
         #[arg(long, value_name = "LEVEL", conflicts_with = "deny")]
         allow: Option<LintSeverity>,
+        /// Lint only the specified package(s) in a workspace.
+        #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
+        packages: Vec<PackageName>,
     },
 
     /// Adds dependencies to a manifest file
@@ -118,6 +121,9 @@ enum Command {
         #[clap(long)]
         #[arg(default_value_t = false)]
         preserve_mtime: bool,
+        /// Package only the specified package(s) in a workspace.
+        #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
+        packages: Vec<PackageName>,
     },
 
     /// Packages and uploads this api to the registry
@@ -260,11 +266,18 @@ async fn main() -> miette::Result<()> {
             dry_run,
             set_version,
             preserve_mtime,
-        } => command::package(output_directory, dry_run, set_version, preserve_mtime)
-            .await
-            .wrap_err(miette!(
-                "failed to export `{package}` into the buffrs package format"
-            )),
+            packages,
+        } => command::package(
+            output_directory,
+            dry_run,
+            set_version,
+            preserve_mtime,
+            &packages,
+        )
+        .await
+        .wrap_err(miette!(
+            "failed to export `{package}` into the buffrs package format"
+        )),
         Command::Publish {
             registry,
             repository,
@@ -284,13 +297,19 @@ async fn main() -> miette::Result<()> {
         .wrap_err(miette!(
             "failed to publish `{package}` to `{registry}:{repository}`",
         )),
-        Command::Lint { deny, allow: _ } => {
+        Command::Lint {
+            deny,
+            allow: _,
+            packages,
+        } => {
             let deny_warnings = matches!(deny, Some(LintSeverity::Warnings));
 
-            command::lint(deny_warnings).await.wrap_err(miette!(
-                "failed to lint protocol buffers in `{}`",
-                PackageStore::PROTO_PATH
-            ))
+            command::lint(deny_warnings, &packages)
+                .await
+                .wrap_err(miette!(
+                    "failed to lint protocol buffers in `{}`",
+                    PackageStore::PROTO_PATH
+                ))
         }
         Command::Install {
             preserve_local_mtime,

@@ -31,6 +31,7 @@ use crate::{
     manifest::{
         MANIFEST_FILE, Manifest,
         package::{Dependency, PackageManifest, PackagesManifest},
+        workspace::Workspace,
     },
     operations::install::{Install, InstallationContext, NetworkMode},
     operations::publish::Publisher,
@@ -246,24 +247,76 @@ pub async fn remove(package: PackageName) -> miette::Result<()> {
     manifest.save_to(Path::new(".")).await
 }
 
-/// Packages the api and writes it to the filesystem
-pub async fn package(
-    directory: impl AsRef<Path>,
+/// Resolves package-bearing workspace members, optionally filtered by `--package`.
+async fn resolve_workspace_packages(
+    workspace: &Workspace,
+    root_path: &Path,
+    packages: &[PackageName],
+) -> miette::Result<Vec<(PathBuf, PackagesManifest)>> {
+    let member_paths = workspace.members(root_path)?;
+    let mut resolved = Vec::new();
+
+    for member_path in member_paths {
+        let manifest_path = root_path.join(&member_path).join(MANIFEST_FILE);
+        let member_manifest = Manifest::require_package_manifest(&manifest_path).await?;
+
+        if member_manifest.package.is_none() {
+            tracing::debug!(
+                "skipping workspace member at {}: no package declaration (dependency-only member)",
+                member_path.display()
+            );
+            continue;
+        }
+
+        resolved.push((member_path, member_manifest));
+    }
+
+    if !packages.is_empty() {
+        for requested in packages {
+            let found = resolved
+                .iter()
+                .any(|(_, m)| m.package.as_ref().is_some_and(|pkg| &pkg.name == requested));
+            ensure!(found, "package `{requested}` not found in workspace");
+        }
+
+        resolved.retain(|(_, m)| {
+            m.package
+                .as_ref()
+                .is_some_and(|pkg| packages.contains(&pkg.name))
+        });
+    }
+
+    Ok(resolved)
+}
+
+/// Validates `--package` filter names against a single-package manifest.
+fn validate_single_package_filter(
+    manifest: &PackagesManifest,
+    packages: &[PackageName],
+) -> miette::Result<()> {
+    for requested in packages {
+        let matches = manifest
+            .package
+            .as_ref()
+            .is_some_and(|pkg| &pkg.name == requested);
+        ensure!(matches, "package `{requested}` not found in manifest");
+    }
+    Ok(())
+}
+
+/// Packages a single resolved package store and writes the `.tgz` unless `dry_run` is set.
+async fn package_member(
+    store: &PackageStore,
+    manifest: &PackagesManifest,
+    directory: &Path,
     dry_run: bool,
-    version: Option<Version>,
     preserve_mtime: bool,
 ) -> miette::Result<()> {
-    let manifest_path = PathBuf::from(MANIFEST_FILE);
-    let manifest = Manifest::require_package_manifest(&manifest_path)
-        .await?
-        .with_version(version);
-    let store = PackageStore::current().await?;
-
     if let Some(ref pkg) = manifest.package {
         store.populate(pkg).await?;
     }
 
-    let package = store.release(&manifest, preserve_mtime).await?;
+    let package = store.release(manifest, preserve_mtime).await?;
 
     if dry_run {
         return Ok(());
@@ -272,13 +325,77 @@ pub async fn package(
     let path = {
         let file = format!("{}-{}.tgz", package.name(), package.version());
 
-        directory.as_ref().join(file)
+        directory.join(file)
     };
 
     fs::write(path, package.tgz)
         .await
         .into_diagnostic()
         .wrap_err("failed to write package release to the current directory")
+}
+
+/// Packages the api and writes it to the filesystem.
+///
+/// Behavior depends on the manifest type:
+/// - **Package**: Exports the current package archive
+/// - **Workspace**: Exports archives for all (or `--package`-filtered) workspace members
+pub async fn package(
+    directory: impl AsRef<Path>,
+    dry_run: bool,
+    version: Option<Version>,
+    preserve_mtime: bool,
+    packages: &[PackageName],
+) -> miette::Result<()> {
+    let manifest = Manifest::load().await?;
+
+    match manifest {
+        Manifest::Package(manifest) => {
+            validate_single_package_filter(&manifest, packages)?;
+            let manifest = manifest.with_version(version);
+            let store = PackageStore::current().await?;
+
+            package_member(
+                &store,
+                &manifest,
+                directory.as_ref(),
+                dry_run,
+                preserve_mtime,
+            )
+            .await
+        }
+        Manifest::Workspace(workspace_manifest) => {
+            let root_path = env::current_dir()
+                .into_diagnostic()
+                .wrap_err("current dir could not be retrieved")?;
+
+            let members =
+                resolve_workspace_packages(&workspace_manifest.workspace, &root_path, packages)
+                    .await?;
+
+            tracing::info!(
+                "workspace found. packaging {} packages in workspace",
+                members.len()
+            );
+
+            for (member_path, member_manifest) in members {
+                tracing::info!("packaging workspace member: {}", member_path.display());
+
+                let member_manifest = member_manifest.with_version(version.clone());
+                let store = PackageStore::open(root_path.join(&member_path)).await?;
+
+                package_member(
+                    &store,
+                    &member_manifest,
+                    directory.as_ref(),
+                    dry_run,
+                    preserve_mtime,
+                )
+                .await?;
+            }
+
+            Ok(())
+        }
+    }
 }
 
 /// Publishes the api package to the registry
@@ -396,37 +513,86 @@ pub async fn list() -> miette::Result<()> {
     Ok(())
 }
 
-/// Parses current package and validates rules.
+/// Parses current package (or workspace members) and validates rules.
 ///
 /// Every violation is printed. The command fails when an error-level violation
 /// is present, and also when `deny_warnings` is set and a warning is present.
 #[cfg(feature = "validation")]
-pub async fn lint(deny_warnings: bool) -> miette::Result<()> {
-    let manifest_path = PathBuf::from(MANIFEST_FILE);
-    let manifest = Manifest::require_package_manifest(&manifest_path).await?;
-    let store = PackageStore::current().await?;
+pub async fn lint(deny_warnings: bool, packages: &[PackageName]) -> miette::Result<()> {
+    let manifest = Manifest::load().await?;
 
-    let pkg = manifest.package.ok_or(miette!(
-        "a [package] section must be declared run the linter"
-    ))?;
+    match manifest {
+        Manifest::Package(manifest) => {
+            validate_single_package_filter(&manifest, packages)?;
+            let store = PackageStore::current().await?;
 
-    store.populate(&pkg).await?;
-    let violations = store.validate(&pkg).await?;
-    let fatal = violations
-        .iter()
-        .filter(|violation| violation.level.causes_lint_failure(deny_warnings))
-        .count();
+            let pkg = manifest.package.ok_or(miette!(
+                "a [package] section must be declared run the linter"
+            ))?;
 
-    violations
-        .into_iter()
-        .map(miette::Report::new)
-        .for_each(|r| eprintln!("{r:?}"));
+            store.populate(&pkg).await?;
+            let violations = store.validate(&pkg).await?;
+            let fatal = violations
+                .iter()
+                .filter(|violation| violation.level.causes_lint_failure(deny_warnings))
+                .count();
 
-    if fatal > 0 {
-        bail!("found {fatal} rule violation(s)");
+            violations
+                .into_iter()
+                .map(miette::Report::new)
+                .for_each(|r| eprintln!("{r:?}"));
+
+            if fatal > 0 {
+                bail!("found {fatal} rule violation(s)");
+            }
+
+            Ok(())
+        }
+        Manifest::Workspace(workspace_manifest) => {
+            let root_path = env::current_dir()
+                .into_diagnostic()
+                .wrap_err("current dir could not be retrieved")?;
+
+            let members =
+                resolve_workspace_packages(&workspace_manifest.workspace, &root_path, packages)
+                    .await?;
+
+            tracing::info!(
+                "workspace found. linting {} packages in workspace",
+                members.len()
+            );
+
+            let mut total_fatal = 0usize;
+
+            for (member_path, member_manifest) in members {
+                let Some(pkg) = member_manifest.package else {
+                    continue;
+                };
+
+                tracing::info!("linting workspace member: {}", member_path.display());
+
+                let store = PackageStore::open(root_path.join(&member_path)).await?;
+                store.populate(&pkg).await?;
+                let violations = store.validate(&pkg).await?;
+
+                total_fatal += violations
+                    .iter()
+                    .filter(|violation| violation.level.causes_lint_failure(deny_warnings))
+                    .count();
+
+                violations
+                    .into_iter()
+                    .map(miette::Report::new)
+                    .for_each(|r| eprintln!("{r:?}"));
+            }
+
+            if total_fatal > 0 {
+                bail!("found {total_fatal} rule violation(s)");
+            }
+
+            Ok(())
+        }
     }
-
-    Ok(())
 }
 
 /// Logs you in for a registry
